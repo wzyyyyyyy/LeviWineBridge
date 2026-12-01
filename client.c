@@ -16,6 +16,7 @@
 #include "input_fix.h"
 #include "font_fix.h"
 #include "shell_fix.h"
+#include "social_bridge.h"
 
 typedef int (WINAPI *MessageBoxFn)(HWND, LPCWSTR, LPCWSTR, UINT);
 static MessageBoxFn original_message_box;
@@ -155,6 +156,10 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
     (void)reserved;
     if (reason != DLL_PROCESS_ATTACH) return TRUE;
     DisableThreadLibraryCalls(module);
+    /* Wine's GDK shim queues some XSAPI/libHttpClient completions on manual
+     * XTaskQueue ports that nobody dispatches; let the shim auto-dispatch them
+     * so Xbox social HTTP completions run. Harmless without that shim. */
+    (void)SetEnvironmentVariableA("XGR_TQ_AUTO_MANUAL", "1");
     (void)start_heap_guard(module);
     (void)start_console_bridge(module);
     (void)start_render_scale(module);
@@ -163,6 +168,7 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
     (void)start_input_fix();
     (void)start_font_fix();
     (void)start_shell_fix(module);
+    (void)start_social_bridge();
     DWORD a = GetEnvironmentVariableA("LEVI_GAME_AUTH_URL", endpoint, sizeof endpoint);
     DWORD b = GetEnvironmentVariableA("LEVI_GAME_AUTH_TOKEN", token, sizeof token);
     /* Inert on ordinary Windows launches, or when no launcher bridge exists. */

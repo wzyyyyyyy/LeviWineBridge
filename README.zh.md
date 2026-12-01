@@ -5,6 +5,8 @@
 这是一个面向 Wine 中 Minecraft 基岩版的 LeviLamina 客户端配套插件，用于在原生宿主（如 macOS 上的 LeviLauncher）与 Wine 游戏进程之间提供系统桥接和兼容性修复：
 
 - **Xbox 登录桥接**：游戏生成设备码后，插件通过本机回环把提示和登录结果交给兼容的原生启动器，由启动器打开微软验证页并显示登录进度；启动器不可用时，游戏继续显示原登录提示。身份验证与凭据存储仍由游戏的 XGameRuntime 处理。
+- **Xbox Live 社交桥接**：仅在 Wine 且配套的 LeviLauncher `xgameruntime` 兼容层下生效。自动分发 XSAPI/libHttpClient 留在手动 `XTaskQueue` 端口上的完成项，签发放行后的 presence 发布，并把按标题过滤的成就查询重定向到账号令牌所属标题，恢复好友列表、在线状态、成就与个人资料概览。
+- **游戏内浏览器链接**：仅在 Wine 下生效。运行时定位游戏的平台链接服务，将设置/账户页面的 http(s) 链接交给系统默认浏览器打开，同时保留游戏自身的链接调用，避免返回游戏后界面输入被锁住。
 - **原生终端控制台桥接**：启用实例控制台时，插件在进程内接管标准流与 Win32 Console API（支持 ANSI 色彩、UTF-8 中文输出与交互输入），通过本机回环桥接到宿主默认终端应用（如 Ghostty、iTerm2、Terminal.app 等）。
 - **原生 Finder 与文件选择对话框桥接**：仅在 Wine 下激活（可通过 `LEVI_WINE_SHELL_FIX=0` 关闭）。接管 `ShellExecuteW/A`、`ShellExecuteExW/A`、`SHOpenFolderAndSelectItems` 以及 `CreateProcessW/A` / `WinExec`（`explorer.exe` / `cmd /c start`）的打开目录与定位文件调用，通过本机回环交由 macOS 原生 Finder 打开（无启动器时自动回退到 `winebrowser.exe`）；在启动器桥接可用时同时接管 `GetOpenFileNameW/A`、`GetSaveFileNameW/A` 与 `SHBrowseForFolderW/A`，弹出 macOS 原生打开/保存文件与选目录面板。
 - **Wine 输入体验修复**：仅在 Wine 下激活，包含重获焦点首帧防视角甩头、切窗自动释放粘连修饰/移动键，以及游戏内 `Cmd+C/V/X/A` 快捷键映射。
