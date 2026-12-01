@@ -156,10 +156,6 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
     (void)reserved;
     if (reason != DLL_PROCESS_ATTACH) return TRUE;
     DisableThreadLibraryCalls(module);
-    /* Wine's GDK shim queues some XSAPI/libHttpClient completions on manual
-     * XTaskQueue ports that nobody dispatches; let the shim auto-dispatch them
-     * so Xbox social HTTP completions run. Harmless without that shim. */
-    (void)SetEnvironmentVariableA("XGR_TQ_AUTO_MANUAL", "1");
     (void)start_heap_guard(module);
     (void)start_console_bridge(module);
     (void)start_render_scale(module);
