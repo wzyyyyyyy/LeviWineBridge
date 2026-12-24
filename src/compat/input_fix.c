@@ -1,19 +1,27 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-#ifndef LEVI_WINE_BRIDGE_INPUT_FIX_H
-#define LEVI_WINE_BRIDGE_INPUT_FIX_H
+#include "compat/input_fix.h"
+
+int levi_raw_mouse_is_spike(int32_t dx, int32_t dy, uint16_t flags,
+                            uint64_t now_ms, uint64_t guard_until_ms) {
+    if (now_ms > guard_until_ms) return 0;
+    if (flags & LEVI_MOUSE_MOVE_ABSOLUTE) return 0;
+    return dx > 180 || dx < -180 || dy > 180 || dy < -180;
+}
+
+#if defined(_WIN32) && !defined(LEVI_UNIT_TEST)
+
+#include "common/pe_hook.h"
+#include "common/win_utils.h"
+#include "graphics/render_scale.h"
+
+#include <string.h>
 
 #ifndef MAPVK_VK_TO_VSC
 #define MAPVK_VK_TO_VSC 0
 #endif
 
-/* Drop anomalous single-packet mouse jumps right after regaining focus. */
-static int levi_raw_mouse_is_spike(LONG dx, LONG dy, USHORT flags, ULONGLONG now_ms, ULONGLONG guard_until_ms) {
-    if (now_ms > guard_until_ms) return 0;
-    if (flags & MOUSE_MOVE_ABSOLUTE) return 0;
-    return dx > 180 || dx < -180 || dy > 180 || dy < -180;
-}
-
-#ifndef LEVI_INPUT_FIX_PURE_TEST
+_Static_assert(LEVI_MOUSE_MOVE_ABSOLUTE == MOUSE_MOVE_ABSOLUTE,
+               "LEVI_MOUSE_MOVE_ABSOLUTE mismatch");
 
 typedef UINT (WINAPI *GetRawInputDataFn)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
 
@@ -81,7 +89,8 @@ static UINT WINAPI bridge_get_raw_input_data(HRAWINPUT hRawInput, UINT uiCommand
 }
 
 static LRESULT CALLBACK input_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    WNDPROC orig = (WNDPROC)InterlockedCompareExchangePointer((PVOID volatile *)&input_orig_wndproc, NULL, NULL);
+    WNDPROC orig = (WNDPROC)InterlockedCompareExchangePointer(
+        (PVOID volatile *)&input_orig_wndproc, NULL, NULL);
     if (!orig) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
     (void)render_scale_adjust_message(hwnd, msg, &lParam);
@@ -91,7 +100,7 @@ static LRESULT CALLBACK input_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         input_held_mask = 0;
         input_cmd_shortcut_down = 0;
         InterlockedCompareExchangePointer((PVOID volatile *)&input_hwnd, NULL, (PVOID)hwnd);
-        InterlockedCompareExchangePointer((PVOID volatile *)&g_scale_hwnd, NULL, (PVOID)hwnd);
+        render_scale_on_hwnd_destroy(hwnd);
         break;
 
     case WM_SETFOCUS:
@@ -183,36 +192,8 @@ static void input_patch_exe_iat(void) {
     }
     if (!real_get_raw_input_data) return;
 
-    BYTE *base = (BYTE *)exe;
-    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
-    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return;
-    DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-    if (!rva) return;
-
-    HMODULE pinned = NULL;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                            (LPCWSTR)&bridge_get_raw_input_data, &pinned)) {
-        return;
-    }
-
-    for (IMAGE_IMPORT_DESCRIPTOR *desc = (IMAGE_IMPORT_DESCRIPTOR *)(base + rva); desc->Name; ++desc) {
-        if (!desc->OriginalFirstThunk || !desc->FirstThunk) continue;
-        IMAGE_THUNK_DATA64 *lookup = (IMAGE_THUNK_DATA64 *)(base + desc->OriginalFirstThunk);
-        IMAGE_THUNK_DATA64 *iat = (IMAGE_THUNK_DATA64 *)(base + desc->FirstThunk);
-        for (; lookup->u1.AddressOfData; ++lookup, ++iat) {
-            if (IMAGE_SNAP_BY_ORDINAL64(lookup->u1.Ordinal)) continue;
-            IMAGE_IMPORT_BY_NAME *imp = (IMAGE_IMPORT_BY_NAME *)(base + lookup->u1.AddressOfData);
-            if (strcmp((const char *)imp->Name, "GetRawInputData") != 0) continue;
-            if ((PVOID)(ULONG_PTR)iat->u1.Function == (PVOID)&bridge_get_raw_input_data) return;
-            DWORD protection;
-            if (!VirtualProtect(&iat->u1.Function, sizeof(void *), PAGE_READWRITE, &protection)) return;
-            InterlockedExchangePointer((PVOID volatile *)&iat->u1.Function, (PVOID)&bridge_get_raw_input_data);
-            VirtualProtect(&iat->u1.Function, sizeof(void *), protection, &protection);
-            return;
-        }
-    }
+    const LeviIatHook hook = { "GetRawInputData", (PVOID)&bridge_get_raw_input_data, NULL };
+    (void)levi_patch_iat(exe, &hook, 1, 1, NULL);
 }
 
 typedef struct {
@@ -241,19 +222,14 @@ static BOOL CALLBACK input_enum_windows(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
-static void input_try_subclass_hwnd(HWND target) {
+void input_try_subclass_hwnd(HWND target) {
     if (!target || !IsWindow(target)) return;
     HWND current = (HWND)InterlockedCompareExchangePointer((PVOID volatile *)&input_hwnd, NULL, NULL);
     if (current == target && IsWindow(current)) return;
 
     WNDPROC existing = (WNDPROC)GetWindowLongPtrW(target, GWLP_WNDPROC);
     if (!existing || existing == input_wndproc) return;
-
-    HMODULE pinned = NULL;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                            (LPCWSTR)&input_wndproc, &pinned)) {
-        return;
-    }
+    if (!levi_pin_self((const void *)&input_wndproc)) return;
 
     InterlockedExchangePointer((PVOID volatile *)&input_orig_wndproc, (PVOID)existing);
     WNDPROC prev = (WNDPROC)SetWindowLongPtrW(target, GWLP_WNDPROC, (LONG_PTR)&input_wndproc);
@@ -294,10 +270,9 @@ static DWORD WINAPI input_fix_thread(void *unused) {
     return 0;
 }
 
-static int start_input_fix(void) {
+int start_input_fix(void) {
     /* Strictly Wine-only: completely inert on native Windows. */
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (!ntdll || !GetProcAddress(ntdll, "wine_get_version")) return 0;
+    if (!levi_is_wine()) return 0;
 
     char flag[16];
     DWORD n = GetEnvironmentVariableA("LEVI_WINE_INPUT_FIX", flag, sizeof flag);
@@ -317,5 +292,4 @@ static int start_input_fix(void) {
     return 1;
 }
 
-#endif /* LEVI_INPUT_FIX_PURE_TEST */
-#endif /* LEVI_WINE_BRIDGE_INPUT_FIX_H */
+#endif /* defined(_WIN32) && !defined(LEVI_UNIT_TEST) */

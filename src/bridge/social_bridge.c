@@ -1,17 +1,21 @@
-/* SPDX-License-Identifier: GPL-3.0-only */
-#ifndef LEVI_WINE_BRIDGE_SOCIAL_BRIDGE_H
-#define LEVI_WINE_BRIDGE_SOCIAL_BRIDGE_H
+/* SPDX-License-Identifier: GPL-3.0-only
+ *
+ * Wine-only Xbox HTTP and browser integration using PreLoader's hook chain.
+ */
+#if defined(_WIN32) && !defined(LEVI_UNIT_TEST)
 
-/* Wine-only Xbox HTTP and browser integration using PreLoader's hook chain. */
-#include <windows.h>
+#include "bridge/social_bridge.h"
+#include "common/win_utils.h"
+
 #include <shellapi.h>
-#include <stdint.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define SOCIAL_LOG_PATH "C:\\xgr_social.log"
+
 static CRITICAL_SECTION social_cs;
 static INIT_ONCE social_once = INIT_ONCE_STATIC_INIT;
 static HANDLE social_log_file = INVALID_HANDLE_VALUE;
@@ -66,8 +70,9 @@ static void social_log(const char *format, ...) {
         int record_length = snprintf(record, sizeof record, "[%lu] %s\r\n",
                                      (unsigned long)GetCurrentThreadId(), line);
         DWORD written = 0;
-        if (record_length > 0 && record_length < (int)sizeof record)
+        if (record_length > 0 && record_length < (int)sizeof record) {
             (void)WriteFile(social_log_file, record, (DWORD)record_length, &written, NULL);
+        }
     }
     social_unlock();
     OutputDebugStringA(line);
@@ -107,12 +112,14 @@ static int social_rewrite_achievements(const char *url, char *out, size_t out_si
     size_t prefix;
     char replacement[64];
     static const char service[] = "https://achievements.xboxlive.com/";
+
     if (!url || _strnicmp(url, service, sizeof service - 1)) return 0;
     length = GetEnvironmentVariableA("LEVI_ACH_REWRITE", off, sizeof off);
     if (length > 0 && length < sizeof off && (!_stricmp(off, "0") || !_stricmp(off, "off"))) return 0;
     length = GetEnvironmentVariableA("XGR_XBL_TITLE_ID", title, sizeof title);
     if (length == 0 || length >= sizeof title) return 0;
     if (strspn(title, "0123456789") != length) return 0;
+
     value = strchr(url, '?');
     while (value && strncmp(value + 1, "titleId=", sizeof "titleId=" - 1)) {
         value = strpbrk(value + 1, "&#");
@@ -124,6 +131,7 @@ static int social_rewrite_achievements(const char *url, char *out, size_t out_si
     while (*end && *end != '&' && *end != '#') ++end;
     value_length = (size_t)(end - value);
     if (value_length == strlen(title) && !strncmp(value, title, value_length)) return 0;
+
     snprintf(replacement, sizeof replacement, "%.31s", title);
     prefix = (size_t)(value - url);
     if (prefix + strlen(replacement) + strlen(end) + 1 > out_size) return 0;
@@ -145,6 +153,7 @@ static HRESULT WINAPI social_perform(void *call, void *async_block) {
     const char *method = NULL, *url = NULL, *authorization = NULL, *signature = NULL;
     char body[96], new_signature[128], old_signature[128];
     static const char presence_service[] = "https://userpresence.xboxlive.com/";
+
     if (FAILED(social_get_url(call, &method, &url)) || !method || !url ||
         strcmp(method, "POST") || _strnicmp(url, presence_service, sizeof presence_service - 1)) {
         return social_original_perform(call, async_block);
@@ -159,7 +168,8 @@ static HRESULT WINAPI social_perform(void *call, void *async_block) {
                    (unsigned long)auth_result, authorization && *authorization);
         return social_original_perform(call, async_block);
     }
-    if (!social_prepare_presence(method, url, authorization, body, sizeof body, new_signature, sizeof new_signature)) {
+    if (!social_prepare_presence(method, url, authorization, body, sizeof body,
+                                 new_signature, sizeof new_signature)) {
         social_log("Presence rewrite declined by shim");
         return social_original_perform(call, async_block);
     }
@@ -187,7 +197,8 @@ static void social_install_http(SocialPlHookFn hook, HMODULE http, HMODULE shim)
     social_set_header = (SocialSetHeaderFn)(void *)GetProcAddress(http, "HCHttpCallRequestSetHeader");
     social_set_body = (SocialSetBodyFn)(void *)GetProcAddress(http, "HCHttpCallRequestSetRequestBodyString");
     void *perform = (void *)GetProcAddress(http, "HCHttpCallPerformAsync");
-    if (perform && social_prepare_presence && social_get_url && social_get_header && social_set_header && social_set_body) {
+    if (perform && social_prepare_presence && social_get_url &&
+        social_get_header && social_set_header && social_set_body) {
         int result = hook(perform, social_perform, (void **)&social_original_perform, 200);
         social_log("Presence hook result=%d", result);
     } else {
@@ -196,16 +207,18 @@ static void social_install_http(SocialPlHookFn hook, HMODULE http, HMODULE shim)
 }
 
 /* ---- external-link UI handler ----
- * OreUI's "openExternalLink" event handler lives at game RVA 0x7ade390. It
- * forwards the event's URL object (a std::string at event+0x60) to the
- * platform link service, which is silent under Wine. Detour the handler,
- * defensively recover the URL and open it with ShellExecuteW, then run the
- * original handler unchanged. */
+ * OreUI's "openExternalLink" event handler forwards the event's URL object
+ * (a std::string at event+0x60) to the platform link service, which is silent
+ * under Wine. Detour the handler, defensively recover the URL and open it with
+ * ShellExecuteW, then run the original handler unchanged. */
 typedef uintptr_t (*SocialLinkFn)(uintptr_t, uintptr_t, uintptr_t, uintptr_t,
                                   uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 typedef HINSTANCE (WINAPI *SocialLinkShellExecuteWFn)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
+
 static SocialLinkFn social_original_external_link;
+static SocialLinkFn social_original_link_service;
 static SocialLinkShellExecuteWFn social_link_shell_execute;
+static volatile LONG social_link_service_installed;
 
 static int social_readable(const void *pointer, size_t size) {
     MEMORY_BASIC_INFORMATION info;
@@ -254,16 +267,10 @@ static int social_external_url(uintptr_t event, char *out, size_t out_size) {
     return 0;
 }
 
-typedef uintptr_t (*SocialLinkServiceFn)(uintptr_t, uintptr_t, uintptr_t, uintptr_t,
-                                         uintptr_t, uintptr_t, uintptr_t, uintptr_t);
-static SocialLinkServiceFn social_original_link_service;
-static volatile LONG social_link_service_installed;
-
 static uintptr_t social_external_link(uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4,
                                       uintptr_t a5, uintptr_t a6, uintptr_t a7, uintptr_t a8) {
     char url[1024];
-    int extracted;
-    extracted = social_external_url(a1, url, sizeof url);
+    int extracted = social_external_url(a1, url, sizeof url);
     if (social_trace_enabled() && !extracted) social_log("EXTLINK extract failed event=%p", (void *)a1);
     if (extracted) {
         WCHAR wide[1024];
@@ -346,9 +353,12 @@ static int social_image_range(HMODULE module, const void *ptr, size_t size, int 
     while (size) {
         MEMORY_BASIC_INFORMATION info;
         if (!VirtualQuery((const void *)address, &info, sizeof info) || info.AllocationBase != (void *)module ||
-            info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return 0;
-        if (executable && !(info.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+            info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
             return 0;
+        }
+        if (executable && !(info.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+            return 0;
+        }
         size_t available = info.RegionSize - (address - (uintptr_t)info.BaseAddress);
         if (size <= available) return 1;
         address += available;
@@ -386,12 +396,15 @@ static uintptr_t social_scan_link_global(HMODULE game, BYTE **handler) {
         if (size < sizeof handler_signature ||
             section->VirtualAddress >= nt->OptionalHeader.SizeOfImage ||
             size > nt->OptionalHeader.SizeOfImage - section->VirtualAddress ||
-            !social_image_range(game, code, size, 1)) continue;
+            !social_image_range(game, code, size, 1)) {
+            continue;
+        }
         for (DWORD at = 0; at + sizeof handler_signature <= size; ++at) {
             DWORD limit, k;
             if (code[at] != handler_signature[0] ||
-                memcmp(code + at, handler_signature, sizeof handler_signature))
+                memcmp(code + at, handler_signature, sizeof handler_signature)) {
                 continue;
+            }
             limit = size - at < 0x400 ? size - at : 0x400;
             for (k = 0; k + sizeof slot_signature <= limit; ++k) {
                 DWORD call = at + k;
@@ -422,6 +435,7 @@ static DWORD WINAPI social_attach_thread(void *unused) {
     if (!preloader) return 0;
     SocialPlHookFn hook = (SocialPlHookFn)(void *)GetProcAddress(preloader, "pl_hook");
     if (!hook) return 0;
+
     for (int i = 0; i < 2400; ++i) {
         HMODULE http = GetModuleHandleW(L"libHttpClient.dll");
         HMODULE shim = GetModuleHandleW(L"xgameruntime.dll");
@@ -452,8 +466,11 @@ static DWORD WINAPI social_attach_thread(void *unused) {
             if (vtable && social_image_range(game, (const void *)(vtable + 0x6b0), sizeof(uintptr_t), 0)) {
                 uintptr_t slot = *(const uintptr_t *)(vtable + 0x6b0);
                 if (social_image_range(game, (const void *)slot, 16, 1)) {
-                    int result = hook((void *)slot, social_link_service, (void **)&social_original_link_service, 200);
-                    if (!result && social_original_link_service) InterlockedExchange(&social_link_service_installed, 1);
+                    int result = hook((void *)slot, social_link_service,
+                                      (void **)&social_original_link_service, 200);
+                    if (!result && social_original_link_service) {
+                        InterlockedExchange(&social_link_service_installed, 1);
+                    }
                     break;
                 }
             }
@@ -463,11 +480,10 @@ static DWORD WINAPI social_attach_thread(void *unused) {
     return 0;
 }
 
-static void start_social_bridge(void) {
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (!ntdll || !GetProcAddress(ntdll, "wine_get_version")) return;
+void start_social_bridge(void) {
+    if (!levi_is_wine()) return;
     HANDLE thread = CreateThread(NULL, 0, social_attach_thread, NULL, 0, NULL);
     if (thread) CloseHandle(thread);
 }
 
-#endif /* LEVI_WINE_BRIDGE_SOCIAL_BRIDGE_H */
+#endif /* defined(_WIN32) && !defined(LEVI_UNIT_TEST) */

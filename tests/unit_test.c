@@ -1,24 +1,18 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#undef NDEBUG
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>
-#include "protocol.h"
+#include <wchar.h>
 
-typedef uint64_t ULONGLONG;
-typedef int32_t LONG;
-typedef uint16_t USHORT;
-#define MOUSE_MOVE_ABSOLUTE 1
-#define LEVI_HEAP_GUARD_PURE_TEST
-#include "heap_guard.h"
-#define LEVI_INPUT_FIX_PURE_TEST
-#include "input_fix.h"
-#define LEVI_RENDER_SCALE_PURE_TEST
-#include "render_scale.h"
-#define LEVI_DLSS_QUALITY_PURE_TEST
-#include "dlss_quality.h"
-#define LEVI_GPTK4_RTX_FIX_PURE_TEST
-#include "gptk4_rtx_fix.h"
-#define LEVI_SHELL_FIX_PURE_TEST
-#include "shell_fix.h"
+#include "bridge/protocol.h"
+#include "bridge/shell_fix.h"
+#include "common/json_utils.h"
+#include "compat/heap_guard.h"
+#include "compat/input_fix.h"
+#include "graphics/dlss_quality.h"
+#include "graphics/gptk4_rtx_fix.h"
+#include "graphics/render_scale.h"
 
 typedef struct MockNgxParam {
     const LeviNgxParameterVtbl *lpVtbl;
@@ -81,7 +75,7 @@ int main(void) {
     assert(levi_raw_mouse_is_spike(0, -250, 0, 1100, 1180) == 1);
     assert(levi_raw_mouse_is_spike(40, -30, 0, 1100, 1180) == 0);
     assert(levi_raw_mouse_is_spike(400, 0, 0, 1200, 1180) == 0);
-    assert(levi_raw_mouse_is_spike(400, 0, MOUSE_MOVE_ABSOLUTE, 1050, 1180) == 0);
+    assert(levi_raw_mouse_is_spike(400, 0, LEVI_MOUSE_MOVE_ABSOLUTE, 1050, 1180) == 0);
 
     /* Virtual render scale helpers. */
     assert(levi_parse_render_scale(NULL) == 1.0);
@@ -291,5 +285,6 @@ int main(void) {
     assert(levi_heap_guard_is_target_module(L"Z:\\Users\\test\\Instances\\123\\mods\\LeviClient\\LeviWineBridge.dll", L"LeviWineBridge.dll", gdir, gdir_len) == 0);
     assert(levi_heap_guard_is_target_module(L"Z:\\Users\\test\\Instances\\123\\Minecraft.Windows.exe", L"Minecraft.Windows.exe", gdir, gdir_len) == 0);
     assert(levi_heap_guard_is_target_module(L"C:\\windows\\system32\\kernel32.dll", L"kernel32.dll", gdir, gdir_len) == 0);
+
     return 0;
 }

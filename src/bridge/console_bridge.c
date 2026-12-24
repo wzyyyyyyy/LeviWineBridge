@@ -1,8 +1,20 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-#ifndef LEVI_CLIENT_CONSOLE_BRIDGE_H
-#define LEVI_CLIENT_CONSOLE_BRIDGE_H
+#if defined(_WIN32) && !defined(LEVI_UNIT_TEST)
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
 #include <tlhelp32.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "bridge/console_bridge.h"
+#include "common/pe_hook.h"
+#include "common/win_utils.h"
 
 #ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
 #define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
@@ -108,9 +120,12 @@ static BOOL WINAPI bridge_write_console_w(HANDLE h, const VOID *buf, DWORD count
     int needed = WideCharToMultiByte(CP_UTF8, 0, (const WCHAR *)buf, (int)count, NULL, 0, NULL, NULL);
     if (needed > 0) {
         char stack_buf[1024];
-        char *out = needed <= (int)sizeof stack_buf ? stack_buf : (char *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)needed);
+        char *out = needed <= (int)sizeof stack_buf
+                        ? stack_buf
+                        : (char *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)needed);
         if (out) {
-            int converted = WideCharToMultiByte(CP_UTF8, 0, (const WCHAR *)buf, (int)count, out, needed, NULL, NULL);
+            int converted = WideCharToMultiByte(CP_UTF8, 0, (const WCHAR *)buf, (int)count,
+                                                out, needed, NULL, NULL);
             if (converted > 0) console_write_pipe(out, (DWORD)converted);
             if (out != stack_buf) HeapFree(GetProcessHeap(), 0, out);
         }
@@ -238,38 +253,18 @@ static int console_skip_module(HMODULE mod, const WCHAR *name) {
 }
 
 static void console_patch_module_iat(HMODULE mod) {
-    BYTE *base = (BYTE *)mod;
-    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
-    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return;
-    DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-    if (!rva) return;
-    for (IMAGE_IMPORT_DESCRIPTOR *desc = (IMAGE_IMPORT_DESCRIPTOR *)(base + rva); desc->Name; ++desc) {
-        if (!desc->OriginalFirstThunk || !desc->FirstThunk) continue;
-        IMAGE_THUNK_DATA64 *lookup = (IMAGE_THUNK_DATA64 *)(base + desc->OriginalFirstThunk);
-        IMAGE_THUNK_DATA64 *iat = (IMAGE_THUNK_DATA64 *)(base + desc->FirstThunk);
-        for (; lookup->u1.AddressOfData; ++lookup, ++iat) {
-            if (IMAGE_SNAP_BY_ORDINAL64(lookup->u1.Ordinal)) continue;
-            IMAGE_IMPORT_BY_NAME *imp = (IMAGE_IMPORT_BY_NAME *)(base + lookup->u1.AddressOfData);
-            const char *sym = (const char *)imp->Name;
-            PVOID replacement = NULL;
-            if (!strcmp(sym, "GetConsoleMode")) replacement = (PVOID)&bridge_get_console_mode;
-            else if (!strcmp(sym, "SetConsoleMode")) replacement = (PVOID)&bridge_set_console_mode;
-            else if (!strcmp(sym, "WriteConsoleW")) replacement = (PVOID)&bridge_write_console_w;
-            else if (!strcmp(sym, "WriteConsoleA")) replacement = (PVOID)&bridge_write_console_a;
-            else if (!strcmp(sym, "ReadConsoleW")) replacement = (PVOID)&bridge_read_console_w;
-            else if (!strcmp(sym, "ReadConsoleA")) replacement = (PVOID)&bridge_read_console_a;
-            else if (!strcmp(sym, "GetConsoleScreenBufferInfo")) replacement = (PVOID)&bridge_get_console_sbi;
-            else if (!strcmp(sym, "SetConsoleTextAttribute")) replacement = (PVOID)&bridge_set_console_attr;
-            else if (!strcmp(sym, "GetFileType")) replacement = (PVOID)&bridge_get_file_type;
-            if (!replacement || (PVOID)(ULONG_PTR)iat->u1.Function == replacement) continue;
-            DWORD protection;
-            if (!VirtualProtect(&iat->u1.Function, sizeof(void *), PAGE_READWRITE, &protection)) continue;
-            InterlockedExchangePointer((PVOID volatile *)&iat->u1.Function, replacement);
-            VirtualProtect(&iat->u1.Function, sizeof(void *), protection, &protection);
-        }
-    }
+    const LeviIatHook hooks[] = {
+        { "GetConsoleMode",             (PVOID)&bridge_get_console_mode, NULL },
+        { "SetConsoleMode",             (PVOID)&bridge_set_console_mode, NULL },
+        { "WriteConsoleW",              (PVOID)&bridge_write_console_w,  NULL },
+        { "WriteConsoleA",              (PVOID)&bridge_write_console_a,  NULL },
+        { "ReadConsoleW",               (PVOID)&bridge_read_console_w,   NULL },
+        { "ReadConsoleA",               (PVOID)&bridge_read_console_a,   NULL },
+        { "GetConsoleScreenBufferInfo", (PVOID)&bridge_get_console_sbi,  NULL },
+        { "SetConsoleTextAttribute",    (PVOID)&bridge_set_console_attr, NULL },
+        { "GetFileType",                (PVOID)&bridge_get_file_type,    NULL },
+    };
+    (void)levi_patch_iat(mod, hooks, sizeof hooks / sizeof hooks[0], 0, NULL);
 }
 
 static void console_track_handle(HANDLE *list, size_t count, HANDLE h) {
@@ -292,6 +287,7 @@ static void console_rebind_crt(const WCHAR *dll_name, volatile LONG *bound_flag)
     CrtCloseFn close_fn = (CrtCloseFn)(void *)GetProcAddress(crt, "_close");
     if (!open_osf || !dup2_fn || !close_fn) return;
     if (InterlockedCompareExchange(bound_flag, 1, 0) != 0) return;
+
     HANDLE proc = GetCurrentProcess();
     HANDLE dup = NULL;
     if (DuplicateHandle(proc, console_in_read, proc, &dup, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
@@ -299,7 +295,8 @@ static void console_rebind_crt(const WCHAR *dll_name, volatile LONG *bound_flag)
         if (fd >= 0) {
             dup2_fn(fd, 0);
             if (fd != 0) close_fn(fd);
-            console_track_handle(console_extra_in, sizeof console_extra_in / sizeof console_extra_in[0], GetStdHandle(STD_INPUT_HANDLE));
+            console_track_handle(console_extra_in, sizeof console_extra_in / sizeof console_extra_in[0],
+                                 GetStdHandle(STD_INPUT_HANDLE));
         } else {
             CloseHandle(dup);
         }
@@ -430,9 +427,7 @@ static DWORD WINAPI console_input_thread(void *arg) {
 
 static DWORD WINAPI console_bridge_thread(void *unused) {
     (void)unused;
-    HMODULE pinned = NULL;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                       (LPCWSTR)&console_bridge_thread, &pinned);
+    (void)levi_pin_self((const void *)&console_bridge_thread);
     HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
     if (k32) {
         real_get_console_mode = (GetConsoleModeFn)(void *)GetProcAddress(k32, "GetConsoleMode");
@@ -483,7 +478,7 @@ static int console_parse_addr(const char *addr, unsigned short *port_out) {
     return 1;
 }
 
-static int start_console_bridge(HMODULE module) {
+int start_console_bridge(HMODULE module) {
     DWORD a = GetEnvironmentVariableA("LEVI_CONSOLE_ADDR", console_addr, sizeof console_addr);
     DWORD b = GetEnvironmentVariableA("LEVI_CONSOLE_TOKEN", console_token, sizeof console_token);
     if (!a || a >= sizeof console_addr || !b || b >= sizeof console_token) return 0;
@@ -517,4 +512,4 @@ static int start_console_bridge(HMODULE module) {
     return 1;
 }
 
-#endif
+#endif /* defined(_WIN32) && !defined(LEVI_UNIT_TEST) */

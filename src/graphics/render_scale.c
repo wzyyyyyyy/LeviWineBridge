@@ -7,14 +7,12 @@
  * pointer coordinates cleanly so Minecraft renders at W/scale x H/scale while the
  * macOS native helper (libLeviMetalFX.dylib) upscales zero-copy via MTLFXSpatialScaler.
  */
-#ifndef LEVI_WINE_BRIDGE_RENDER_SCALE_H
-#define LEVI_WINE_BRIDGE_RENDER_SCALE_H
+#include "graphics/render_scale.h"
 
 #include <math.h>
 #include <stdlib.h>
-#include <string.h>
 
-static double levi_parse_render_scale(const char *value) {
+double levi_parse_render_scale(const char *value) {
     if (!value || !value[0]) return 1.0;
     char *end = NULL;
     double parsed = strtod(value, &end);
@@ -24,26 +22,31 @@ static double levi_parse_render_scale(const char *value) {
     return parsed;
 }
 
-static LONG levi_scale_down_dim(LONG value, double scale) {
+int32_t levi_scale_down_dim(int32_t value, double scale) {
     if (scale <= 1.01 || value <= 64) return value;
-    LONG scaled = (LONG)llround((double)value / scale);
+    int32_t scaled = (int32_t)llround((double)value / scale);
     if (scaled < 64) scaled = 64;
     if (scaled >= value) scaled = value - 1;
     return scaled;
 }
 
-static LONG levi_scale_down_coord(LONG value, double scale) {
+int32_t levi_scale_down_coord(int32_t value, double scale) {
     if (scale <= 1.01) return value;
-    return (LONG)llround((double)value / scale);
+    return (int32_t)llround((double)value / scale);
 }
 
-static LONG levi_scale_up_coord(LONG value, double scale) {
+int32_t levi_scale_up_coord(int32_t value, double scale) {
     if (scale <= 1.01) return value;
-    return (LONG)llround((double)value * scale);
+    return (int32_t)llround((double)value * scale);
 }
 
-#ifndef LEVI_RENDER_SCALE_PURE_TEST
+#if defined(_WIN32) && !defined(LEVI_UNIT_TEST)
 
+#include "common/pe_hook.h"
+#include "common/win_utils.h"
+#include "compat/input_fix.h"
+
+#include <stdio.h>
 #include <tlhelp32.h>
 
 typedef BOOL (WINAPI *GetClientRectFn)(HWND, LPRECT);
@@ -58,16 +61,19 @@ static HMODULE g_scale_self_module = NULL;
 static WCHAR g_scale_game_dir[MAX_PATH];
 static size_t g_scale_game_dir_len = 0;
 static volatile LONG g_dispatch_msg_hooked = 0;
+
 static GetClientRectFn real_get_client_rect = NULL;
 static ScreenToClientFn real_screen_to_client = NULL;
 static ClientToScreenFn real_client_to_screen = NULL;
 static CreateWindowExWFn real_create_window_ex_w = NULL;
 static DispatchMessageWFn real_dispatch_message_w = NULL;
 
-static void input_try_subclass_hwnd(HWND hwnd);
-
-static int render_scale_is_active(void) {
+int render_scale_is_active(void) {
     return g_render_scale > 1.01;
+}
+
+void render_scale_on_hwnd_destroy(HWND hwnd) {
+    InterlockedCompareExchangePointer((PVOID volatile *)&g_scale_hwnd, NULL, (PVOID)hwnd);
 }
 
 static int render_scale_is_target_hwnd(HWND hwnd) {
@@ -137,8 +143,8 @@ static HWND WINAPI bridge_create_window_ex_w(DWORD exStyle, LPCWSTR className, L
         if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) {
             int maxW = (int)(work.right - work.left);
             int maxH = (int)(work.bottom - work.top);
-            int scaledW = (int)levi_scale_up_coord((LONG)w, g_render_scale);
-            int scaledH = (int)levi_scale_up_coord((LONG)h, g_render_scale);
+            int scaledW = (int)levi_scale_up_coord((int32_t)w, g_render_scale);
+            int scaledH = (int)levi_scale_up_coord((int32_t)h, g_render_scale);
             if (maxW >= 200 && scaledW > maxW) scaledW = maxW;
             if (maxH >= 200 && scaledH > maxH) scaledH = maxH;
             w = scaledW;
@@ -182,8 +188,8 @@ static LRESULT WINAPI bridge_dispatch_message_w(const MSG *lpMsg) {
         render_scale_is_client_mouse_msg(lpMsg->message) &&
         render_scale_is_target_hwnd(lpMsg->hwnd)) {
         MSG scaled = *lpMsg;
-        LONG x = (LONG)(short)LOWORD(scaled.lParam);
-        LONG y = (LONG)(short)HIWORD(scaled.lParam);
+        int32_t x = (int32_t)(short)LOWORD(scaled.lParam);
+        int32_t y = (int32_t)(short)HIWORD(scaled.lParam);
         WORD sx = (WORD)(short)levi_scale_down_coord(x, g_render_scale);
         WORD sy = (WORD)(short)levi_scale_down_coord(y, g_render_scale);
         scaled.lParam = MAKELPARAM(sx, sy);
@@ -192,12 +198,12 @@ static LRESULT WINAPI bridge_dispatch_message_w(const MSG *lpMsg) {
     return fn(lpMsg);
 }
 
-static int render_scale_adjust_message(HWND hwnd, UINT msg, LPARAM *lParam) {
+int render_scale_adjust_message(HWND hwnd, UINT msg, LPARAM *lParam) {
     if (!lParam || !render_scale_is_active()) return 0;
     if (!render_scale_is_target_hwnd(hwnd)) return 0;
     if (msg == WM_SIZE) {
-        LONG w = (LONG)LOWORD(*lParam);
-        LONG h = (LONG)HIWORD(*lParam);
+        int32_t w = (int32_t)LOWORD(*lParam);
+        int32_t h = (int32_t)HIWORD(*lParam);
         if (w >= 64 && h >= 64) {
             WORD sw = (WORD)levi_scale_down_dim(w, g_render_scale);
             WORD sh = (WORD)levi_scale_down_dim(h, g_render_scale);
@@ -210,8 +216,8 @@ static int render_scale_adjust_message(HWND hwnd, UINT msg, LPARAM *lParam) {
      * before reaching any subclassed WndProc (including mod overlays such as arke). */
     if (!InterlockedCompareExchange(&g_dispatch_msg_hooked, 0, 0) &&
         render_scale_is_client_mouse_msg(msg)) {
-        LONG x = (LONG)(short)LOWORD(*lParam);
-        LONG y = (LONG)(short)HIWORD(*lParam);
+        int32_t x = (int32_t)(short)LOWORD(*lParam);
+        int32_t y = (int32_t)(short)HIWORD(*lParam);
         WORD sx = (WORD)(short)levi_scale_down_coord(x, g_render_scale);
         WORD sy = (WORD)(short)levi_scale_down_coord(y, g_render_scale);
         *lParam = MAKELPARAM(sx, sy);
@@ -220,7 +226,7 @@ static int render_scale_adjust_message(HWND hwnd, UINT msg, LPARAM *lParam) {
     return 0;
 }
 
-static int render_scale_patch_module_iat(HMODULE mod, int isMainExe) {
+static int render_scale_patch_module_iat(HMODULE mod, int is_main_exe) {
     if (!mod || mod == g_scale_self_module) return 0;
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
     if (!user32) return 0;
@@ -231,51 +237,17 @@ static int render_scale_patch_module_iat(HMODULE mod, int isMainExe) {
     if (!real_create_window_ex_w) real_create_window_ex_w = (CreateWindowExWFn)(void *)GetProcAddress(user32, "CreateWindowExW");
     if (!real_dispatch_message_w) real_dispatch_message_w = (DispatchMessageWFn)(void *)GetProcAddress(user32, "DispatchMessageW");
 
-    BYTE *base = (BYTE *)mod;
-    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
-    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return 0;
-    DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-    if (!rva) return 0;
-
-    HMODULE pinned = NULL;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                            (LPCWSTR)&bridge_get_client_rect, &pinned)) {
-        return 0;
-    }
-
-    int patched = 0;
-    for (IMAGE_IMPORT_DESCRIPTOR *desc = (IMAGE_IMPORT_DESCRIPTOR *)(base + rva); desc->Name; ++desc) {
-        if (!desc->OriginalFirstThunk || !desc->FirstThunk) continue;
-        IMAGE_THUNK_DATA64 *lookup = (IMAGE_THUNK_DATA64 *)(base + desc->OriginalFirstThunk);
-        IMAGE_THUNK_DATA64 *iat = (IMAGE_THUNK_DATA64 *)(base + desc->FirstThunk);
-        for (; lookup->u1.AddressOfData; ++lookup, ++iat) {
-            if (IMAGE_SNAP_BY_ORDINAL64(lookup->u1.Ordinal)) continue;
-            IMAGE_IMPORT_BY_NAME *imp = (IMAGE_IMPORT_BY_NAME *)(base + lookup->u1.AddressOfData);
-            const char *sym = (const char *)imp->Name;
-            PVOID replacement = NULL;
-            if (!strcmp(sym, "GetClientRect") && real_get_client_rect) {
-                replacement = (PVOID)&bridge_get_client_rect;
-            } else if (!strcmp(sym, "ScreenToClient") && real_screen_to_client) {
-                replacement = (PVOID)&bridge_screen_to_client;
-            } else if (!strcmp(sym, "ClientToScreen") && real_client_to_screen) {
-                replacement = (PVOID)&bridge_client_to_screen;
-            } else if (isMainExe && !strcmp(sym, "CreateWindowExW") && real_create_window_ex_w) {
-                replacement = (PVOID)&bridge_create_window_ex_w;
-            } else if (isMainExe && !strcmp(sym, "DispatchMessageW") && real_dispatch_message_w) {
-                replacement = (PVOID)&bridge_dispatch_message_w;
-            }
-            if (!replacement || (PVOID)(ULONG_PTR)iat->u1.Function == replacement) continue;
-            DWORD protection;
-            if (!VirtualProtect(&iat->u1.Function, sizeof(void *), PAGE_READWRITE, &protection)) continue;
-            InterlockedExchangePointer((PVOID volatile *)&iat->u1.Function, replacement);
-            VirtualProtect(&iat->u1.Function, sizeof(void *), protection, &protection);
-            if (replacement == (PVOID)&bridge_dispatch_message_w) {
-                InterlockedExchange(&g_dispatch_msg_hooked, 1);
-            }
-            patched++;
-        }
+    const LeviIatHook hooks[] = {
+        { "GetClientRect",    real_get_client_rect    ? (PVOID)&bridge_get_client_rect    : NULL, NULL },
+        { "ScreenToClient",   real_screen_to_client   ? (PVOID)&bridge_screen_to_client   : NULL, NULL },
+        { "ClientToScreen",   real_client_to_screen   ? (PVOID)&bridge_client_to_screen   : NULL, NULL },
+        { "CreateWindowExW",  (is_main_exe && real_create_window_ex_w)  ? (PVOID)&bridge_create_window_ex_w  : NULL, NULL },
+        { "DispatchMessageW", (is_main_exe && real_dispatch_message_w)  ? (PVOID)&bridge_dispatch_message_w  : NULL, NULL },
+    };
+    uint32_t mask = 0;
+    int patched = levi_patch_iat(mod, hooks, sizeof hooks / sizeof hooks[0], 1, &mask);
+    if (mask & (1u << 4)) {
+        InterlockedExchange(&g_dispatch_msg_hooked, 1);
     }
     return patched;
 }
@@ -285,7 +257,7 @@ static int render_scale_is_game_module_path(const WCHAR *path) {
     return _wcsnicmp(path, g_scale_game_dir, g_scale_game_dir_len) == 0;
 }
 
-static void render_scale_patch_loaded_mods(void) {
+void render_scale_patch_loaded_mods(void) {
     if (!render_scale_is_active() || g_scale_game_dir_len == 0) return;
     HMODULE exe = GetModuleHandleW(NULL);
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
@@ -302,10 +274,9 @@ static void render_scale_patch_loaded_mods(void) {
     CloseHandle(snap);
 }
 
-static int start_render_scale(HMODULE selfModule) {
+int start_render_scale(HMODULE self_module) {
     /* Strictly Wine-only: completely inert on native Windows. */
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (!ntdll || !GetProcAddress(ntdll, "wine_get_version")) return 0;
+    if (!levi_is_wine()) return 0;
 
     char raw[32];
     DWORD n = GetEnvironmentVariableA("LEVI_WINE_RENDER_SCALE", raw, sizeof raw);
@@ -313,28 +284,20 @@ static int start_render_scale(HMODULE selfModule) {
     double scale = levi_parse_render_scale(raw);
     if (scale <= 1.01) return 0;
 
-    g_scale_self_module = selfModule;
+    g_scale_self_module = self_module;
     g_render_scale = scale;
-
-    HMODULE exe = GetModuleHandleW(NULL);
-    DWORD len = exe ? GetModuleFileNameW(exe, g_scale_game_dir, MAX_PATH) : 0;
-    if (len > 0 && len < MAX_PATH) {
-        WCHAR *slash = wcsrchr(g_scale_game_dir, L'\\');
-        if (slash) {
-            slash[1] = L'\0';
-            g_scale_game_dir_len = (size_t)(slash + 1 - g_scale_game_dir);
-        }
-    }
+    g_scale_game_dir_len = levi_get_game_dir(g_scale_game_dir, MAX_PATH);
 
     /* Patch main EXE IAT synchronously during DllMain so the very first window & swapchain use scaled dimensions. */
+    HMODULE exe = GetModuleHandleW(NULL);
     int patched = render_scale_patch_module_iat(exe, 1);
     if (patched > 0) {
         char msg[128];
-        snprintf(msg, sizeof msg, "LeviWineBridge: virtual render scale %.2fx ready (%d hooks)\n", g_render_scale, patched);
+        snprintf(msg, sizeof msg, "LeviWineBridge: virtual render scale %.2fx ready (%d hooks)\n",
+                 g_render_scale, patched);
         OutputDebugStringA(msg);
     }
     return 1;
 }
 
-#endif /* LEVI_RENDER_SCALE_PURE_TEST */
-#endif /* LEVI_WINE_BRIDGE_RENDER_SCALE_H */
+#endif /* defined(_WIN32) && !defined(LEVI_UNIT_TEST) */

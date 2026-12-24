@@ -13,76 +13,24 @@
  * Activated strictly under Wine when D3DMetal DXR is enabled (D3DM_SUPPORT_DXR=1
  * with D3DMETAL_RUNTIME_DIR set, or LEVI_GPTK4_RTX_FIX=1; opt out via
  * LEVI_GPTK4_RTX_FIX=0). Completely inert on native Windows.
- *
- * Without modifying any signed Apple/MetalSharp binaries or executable pages,
- * this hook intercepts d3d12.dll's writable gGFXTDispatch D3D12CreateDevice slot,
- * patches the returned ID3D12Device COM vtable slots to:
- *   1. Normalize D3D12_HEAP_TYPE_CUSTOM + D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE
- *      to D3D12_HEAP_TYPE_DEFAULT in CreateHeap / CreateHeap1 /
- *      CreateCommittedResource / CreateCommittedResource1 / CreateCommittedResource2
- *      so GPU-only heaps use MTLStorageModePrivate natively.
- *   2. As a safety net in CreatePlacedResource / CreatePlacedResource1, redirect
- *      any RAYTRACING_ACCELERATION_STRUCTURE resource placed on a non-DEFAULT heap
- *      to a committed D3D12_HEAP_TYPE_DEFAULT resource.
  */
-#ifndef LEVI_WINE_BRIDGE_GPTK4_RTX_FIX_H
-#define LEVI_WINE_BRIDGE_GPTK4_RTX_FIX_H
+#include "graphics/gptk4_rtx_fix.h"
+#include "common/str_utils.h"
 
-#include <stddef.h>
-#include <stdint.h>
 #include <string.h>
-#include <wchar.h>
 
-#define LEVI_D3D12_HEAP_TYPE_DEFAULT                                 1u
-#define LEVI_D3D12_HEAP_TYPE_UPLOAD                                  2u
-#define LEVI_D3D12_HEAP_TYPE_READBACK                                3u
-#define LEVI_D3D12_HEAP_TYPE_CUSTOM                                  4u
-#define LEVI_D3D12_CPU_PAGE_PROPERTY_UNKNOWN                         0u
-#define LEVI_D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE                   1u
-#define LEVI_D3D12_MEMORY_POOL_UNKNOWN                               0u
-#define LEVI_D3D12_HEAP_FLAG_NONE                                    0u
-#define LEVI_D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE  0x400000u
-
-typedef struct LeviD3D12HeapProperties {
-    uint32_t Type;
-    uint32_t CPUPageProperty;
-    uint32_t MemoryPoolPreference;
-    uint32_t CreationNodeMask;
-    uint32_t VisibleNodeMask;
-} LeviD3D12HeapProperties;
-
-typedef struct LeviD3D12HeapDesc {
-    uint64_t SizeInBytes;
-    LeviD3D12HeapProperties Properties;
-    uint64_t Alignment;
-    uint32_t Flags;
-    uint32_t _pad;
-} LeviD3D12HeapDesc;
-
-static int levi_rtx_ascii_ieq(const char *a, const char *b) {
-    if (!a || !b) return 0;
-    while (*a && *b) {
-        unsigned char ca = (unsigned char)*a++;
-        unsigned char cb = (unsigned char)*b++;
-        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
-        if (ca != cb) return 0;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
-static int levi_rtx_should_activate(const char *override_env,
-                                    const char *dxr_env,
-                                    const char *runtime_dir) {
+int levi_rtx_should_activate(const char *override_env,
+                             const char *dxr_env,
+                             const char *runtime_dir) {
     if (override_env && override_env[0]) {
-        if (levi_rtx_ascii_ieq(override_env, "0") ||
-            levi_rtx_ascii_ieq(override_env, "false") ||
-            levi_rtx_ascii_ieq(override_env, "off")) {
+        if (levi_ascii_ieq(override_env, "0") ||
+            levi_ascii_ieq(override_env, "false") ||
+            levi_ascii_ieq(override_env, "off")) {
             return 0;
         }
-        if (levi_rtx_ascii_ieq(override_env, "1") ||
-            levi_rtx_ascii_ieq(override_env, "true") ||
-            levi_rtx_ascii_ieq(override_env, "on")) {
+        if (levi_ascii_ieq(override_env, "1") ||
+            levi_ascii_ieq(override_env, "true") ||
+            levi_ascii_ieq(override_env, "on")) {
             return 1;
         }
     }
@@ -91,26 +39,13 @@ static int levi_rtx_should_activate(const char *override_env,
     return 1;
 }
 
-static int levi_rtx_is_d3d12_dll(const wchar_t *name) {
+int levi_rtx_is_d3d12_dll(const wchar_t *name) {
     if (!name || !name[0]) return 0;
-    const wchar_t *base = name;
-    for (const wchar_t *p = name; *p; ++p) {
-        if (*p == L'\\' || *p == L'/') base = p + 1;
-    }
-    static const wchar_t target[] = L"d3d12.dll";
-    size_t i = 0;
-    while (base[i] && target[i]) {
-        wchar_t ca = base[i];
-        wchar_t cb = target[i];
-        if (ca >= L'A' && ca <= L'Z') ca = (wchar_t)(ca + (L'a' - L'A'));
-        if (ca != cb) return 0;
-        i++;
-    }
-    return base[i] == L'\0' && target[i] == L'\0';
+    return levi_wide_ieq(levi_wide_basename(name), L"d3d12.dll");
 }
 
-static int levi_rtx_normalize_heap_props(const LeviD3D12HeapProperties *in,
-                                         LeviD3D12HeapProperties *out) {
+int levi_rtx_normalize_heap_props(const LeviD3D12HeapProperties *in,
+                                  LeviD3D12HeapProperties *out) {
     if (!in || !out) return 0;
     if (in->Type == LEVI_D3D12_HEAP_TYPE_CUSTOM &&
         in->CPUPageProperty == LEVI_D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE) {
@@ -123,8 +58,8 @@ static int levi_rtx_normalize_heap_props(const LeviD3D12HeapProperties *in,
     return 0;
 }
 
-static int levi_rtx_normalize_heap_desc(const LeviD3D12HeapDesc *in,
-                                        LeviD3D12HeapDesc *out) {
+int levi_rtx_normalize_heap_desc(const LeviD3D12HeapDesc *in,
+                                 LeviD3D12HeapDesc *out) {
     if (!in || !out) return 0;
     if (!levi_rtx_normalize_heap_props(&in->Properties, &out->Properties)) return 0;
     out->SizeInBytes = in->SizeInBytes;
@@ -134,8 +69,8 @@ static int levi_rtx_normalize_heap_desc(const LeviD3D12HeapDesc *in,
     return 1;
 }
 
-static int levi_rtx_needs_placed_as_fallback(uint32_t initial_state,
-                                             const LeviD3D12HeapDesc *heap_desc) {
+int levi_rtx_needs_placed_as_fallback(uint32_t initial_state,
+                                      const LeviD3D12HeapDesc *heap_desc) {
     if ((initial_state & LEVI_D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE) == 0) {
         return 0;
     }
@@ -143,7 +78,7 @@ static int levi_rtx_needs_placed_as_fallback(uint32_t initial_state,
     return heap_desc->Properties.Type != LEVI_D3D12_HEAP_TYPE_DEFAULT;
 }
 
-static int levi_rtx_has_jmp_rax(const uint8_t *code, size_t start, size_t limit) {
+static int rtx_has_jmp_rax(const uint8_t *code, size_t start, size_t limit) {
     for (size_t j = start; j + 2 <= limit; ++j) {
         if (code[j] == 0xff && code[j + 1] == 0xe0) return 1;
     }
@@ -154,8 +89,8 @@ static int levi_rtx_has_jmp_rax(const uint8_t *code, size_t start, size_t limit)
  *   GPTK 3: 48 8b 05 <disp32> ; 48 ff e0 (or ff e0)
  *   GPTK 4: 48 8b 05 <disp32> ; 48 85 c0 ; 74 <rel8> (or 0f 84 <rel32>) ... jmp rax
  * Skipping EnsureDXGIInitialized's pCreateDXGIFactory2 load (which uses jne + call rax). */
-static int levi_find_d3d12_create_device_slot(const uint8_t *code, size_t max_len,
-                                              int32_t *out_disp, size_t *out_next_offset) {
+int levi_find_d3d12_create_device_slot(const uint8_t *code, size_t max_len,
+                                       int32_t *out_disp, size_t *out_next_offset) {
     if (!code || max_len < 9 || !out_disp || !out_next_offset) return 0;
     for (size_t i = 0; i + 9 <= max_len; ++i) {
         if (code[i] != 0x48 || code[i + 1] != 0x8b || code[i + 2] != 0x05) continue;
@@ -177,7 +112,7 @@ static int levi_find_d3d12_create_device_slot(const uint8_t *code, size_t max_le
             if (after_je > 0) {
                 size_t scan_end = after_je + 48;
                 if (scan_end > max_len) scan_end = max_len;
-                if (levi_rtx_has_jmp_rax(code, after_je, scan_end)) {
+                if (rtx_has_jmp_rax(code, after_je, scan_end)) {
                     matched = 1;
                 }
             }
@@ -195,10 +130,12 @@ static int levi_find_d3d12_create_device_slot(const uint8_t *code, size_t max_le
     return 0;
 }
 
-#ifndef LEVI_GPTK4_RTX_FIX_PURE_TEST
+#if defined(_WIN32) && !defined(LEVI_UNIT_TEST)
+
+#include "common/pe_hook.h"
+#include "common/win_utils.h"
 
 #include <d3d12.h>
-#include <stdio.h>
 
 _Static_assert(sizeof(LeviD3D12HeapProperties) == sizeof(D3D12_HEAP_PROPERTIES),
                "LeviD3D12HeapProperties size mismatch");
@@ -302,36 +239,6 @@ typedef HRESULT (STDMETHODCALLTYPE *LeviCreatePlacedResource1Fn)(
     REFIID riid,
     void **resource);
 
-typedef struct LeviRtxUnicodeString {
-    USHORT Length;
-    USHORT MaximumLength;
-    PWSTR Buffer;
-} LeviRtxUnicodeString;
-
-typedef struct LeviRtxLdrDllLoadedData {
-    ULONG Flags;
-    const LeviRtxUnicodeString *FullDllName;
-    const LeviRtxUnicodeString *BaseDllName;
-    PVOID DllBase;
-    ULONG SizeOfImage;
-} LeviRtxLdrDllLoadedData;
-
-typedef union LeviRtxLdrDllNotificationData {
-    LeviRtxLdrDllLoadedData Loaded;
-    LeviRtxLdrDllLoadedData Unloaded;
-} LeviRtxLdrDllNotificationData;
-
-typedef VOID (CALLBACK *LeviRtxLdrDllNotificationFn)(
-    ULONG reason,
-    const LeviRtxLdrDllNotificationData *data,
-    PVOID context);
-
-typedef LONG (NTAPI *LeviRtxLdrRegisterDllNotificationFn)(
-    ULONG flags,
-    LeviRtxLdrDllNotificationFn fn,
-    PVOID context,
-    PVOID *cookie);
-
 static volatile LONG g_rtx_d3d12_hooked = 0;
 static volatile LONG g_rtx_watcher_started = 0;
 static volatile LONG g_rtx_logged_vtable = 0;
@@ -348,37 +255,6 @@ static LeviCreateCommittedResource1Fn volatile g_orig_create_committed1 = NULL;
 static LeviCreateHeap1Fn volatile g_orig_create_heap1 = NULL;
 static LeviCreateCommittedResource2Fn volatile g_orig_create_committed2 = NULL;
 static LeviCreatePlacedResource1Fn volatile g_orig_create_placed1 = NULL;
-
-static void rtx_log_line(const char *msg) {
-    OutputDebugStringA(msg);
-    fputs(msg, stderr);
-    fflush(stderr);
-}
-
-static int rtx_patch_pointer_slot(PVOID volatile *slot,
-                                  PVOID replacement,
-                                  PVOID volatile *saved_orig) {
-    if (!slot || !replacement || !saved_orig) return 0;
-    PVOID current = InterlockedCompareExchangePointer(slot, NULL, NULL);
-    if (!current) return 0;
-    if (current == replacement) return 1;
-
-    HMODULE pinned = NULL;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                            (LPCWSTR)replacement, &pinned)) {
-        return 0;
-    }
-
-    /* Record the original target before swapping the slot so concurrent callers
-     * never observe a NULL saved_orig pointer. */
-    (void)InterlockedCompareExchangePointer(saved_orig, current, NULL);
-
-    DWORD old_prot = 0;
-    if (!VirtualProtect((LPVOID)slot, sizeof(PVOID), PAGE_READWRITE, &old_prot)) return 0;
-    PVOID prev = InterlockedCompareExchangePointer(slot, replacement, current);
-    VirtualProtect((LPVOID)slot, sizeof(PVOID), old_prot, &old_prot);
-    return prev == current || prev == replacement;
-}
 
 static HRESULT STDMETHODCALLTYPE bridge_create_committed_resource(
     ID3D12Device *self,
@@ -398,7 +274,7 @@ static HRESULT STDMETHODCALLTYPE bridge_create_committed_resource(
     if (heap_properties &&
         levi_rtx_normalize_heap_props((const LeviD3D12HeapProperties *)heap_properties, &fixed)) {
         if (InterlockedCompareExchange(&g_rtx_logged_committed_norm, 1, 0) == 0) {
-            rtx_log_line("[LeviWineBridge] GPTK 4 RTX normalized committed CUSTOM+NOT_AVAILABLE heap -> DEFAULT\n");
+            levi_log("[LeviWineBridge] GPTK 4 RTX normalized committed CUSTOM+NOT_AVAILABLE heap -> DEFAULT\n");
         }
         return orig(self, (const D3D12_HEAP_PROPERTIES *)&fixed, heap_flags, desc,
                     initial_state, optimized_clear_value, riid, resource);
@@ -426,7 +302,7 @@ static HRESULT STDMETHODCALLTYPE bridge_create_committed_resource1(
     if (heap_properties &&
         levi_rtx_normalize_heap_props((const LeviD3D12HeapProperties *)heap_properties, &fixed)) {
         if (InterlockedCompareExchange(&g_rtx_logged_committed_norm, 1, 0) == 0) {
-            rtx_log_line("[LeviWineBridge] GPTK 4 RTX normalized committed CUSTOM+NOT_AVAILABLE heap -> DEFAULT\n");
+            levi_log("[LeviWineBridge] GPTK 4 RTX normalized committed CUSTOM+NOT_AVAILABLE heap -> DEFAULT\n");
         }
         return orig(self, (const D3D12_HEAP_PROPERTIES *)&fixed, heap_flags, desc,
                     initial_state, optimized_clear_value, protected_session, riid, resource);
@@ -454,7 +330,7 @@ static HRESULT STDMETHODCALLTYPE bridge_create_committed_resource2(
     if (heap_properties &&
         levi_rtx_normalize_heap_props((const LeviD3D12HeapProperties *)heap_properties, &fixed)) {
         if (InterlockedCompareExchange(&g_rtx_logged_committed_norm, 1, 0) == 0) {
-            rtx_log_line("[LeviWineBridge] GPTK 4 RTX normalized committed CUSTOM+NOT_AVAILABLE heap -> DEFAULT\n");
+            levi_log("[LeviWineBridge] GPTK 4 RTX normalized committed CUSTOM+NOT_AVAILABLE heap -> DEFAULT\n");
         }
         return orig(self, (const D3D12_HEAP_PROPERTIES *)&fixed, heap_flags, desc,
                     initial_state, optimized_clear_value, protected_session, riid, resource);
@@ -476,11 +352,8 @@ static HRESULT STDMETHODCALLTYPE bridge_create_heap(
     LeviD3D12HeapDesc fixed;
     if (desc && levi_rtx_normalize_heap_desc((const LeviD3D12HeapDesc *)desc, &fixed)) {
         if (InterlockedCompareExchange(&g_rtx_logged_heap_norm, 1, 0) == 0) {
-            char buf[192];
-            snprintf(buf, sizeof buf,
-                     "[LeviWineBridge] GPTK 4 RTX normalized CUSTOM+NOT_AVAILABLE heap -> DEFAULT (size=%llu)\n",
-                     (unsigned long long)fixed.SizeInBytes);
-            rtx_log_line(buf);
+            levi_logf("[LeviWineBridge] GPTK 4 RTX normalized CUSTOM+NOT_AVAILABLE heap -> DEFAULT (size=%llu)\n",
+                      (unsigned long long)fixed.SizeInBytes);
         }
         return orig(self, (const D3D12_HEAP_DESC *)&fixed, riid, heap);
     }
@@ -501,11 +374,8 @@ static HRESULT STDMETHODCALLTYPE bridge_create_heap1(
     LeviD3D12HeapDesc fixed;
     if (desc && levi_rtx_normalize_heap_desc((const LeviD3D12HeapDesc *)desc, &fixed)) {
         if (InterlockedCompareExchange(&g_rtx_logged_heap_norm, 1, 0) == 0) {
-            char buf[192];
-            snprintf(buf, sizeof buf,
-                     "[LeviWineBridge] GPTK 4 RTX normalized CUSTOM+NOT_AVAILABLE heap -> DEFAULT (size=%llu)\n",
-                     (unsigned long long)fixed.SizeInBytes);
-            rtx_log_line(buf);
+            levi_logf("[LeviWineBridge] GPTK 4 RTX normalized CUSTOM+NOT_AVAILABLE heap -> DEFAULT (size=%llu)\n",
+                      (unsigned long long)fixed.SizeInBytes);
         }
         return orig(self, (const D3D12_HEAP_DESC *)&fixed, protected_session, riid, heap);
     }
@@ -542,11 +412,8 @@ static HRESULT STDMETHODCALLTYPE bridge_create_placed_resource(
                 default_props.CreationNodeMask = hdesc.Properties.CreationNodeMask;
                 default_props.VisibleNodeMask = hdesc.Properties.VisibleNodeMask;
                 if (InterlockedCompareExchange(&g_rtx_logged_placed_fallback, 1, 0) == 0) {
-                    char buf[192];
-                    snprintf(buf, sizeof buf,
-                             "[LeviWineBridge] GPTK 4 RTX redirected non-DEFAULT placed AS (heapType=%u) -> committed DEFAULT\n",
-                             (unsigned int)hdesc.Properties.Type);
-                    rtx_log_line(buf);
+                    levi_logf("[LeviWineBridge] GPTK 4 RTX redirected non-DEFAULT placed AS (heapType=%u) -> committed DEFAULT\n",
+                              (unsigned int)hdesc.Properties.Type);
                 }
                 return committed(self, &default_props, D3D12_HEAP_FLAG_NONE, desc,
                                  initial_state, optimized_clear_value, riid, resource);
@@ -586,11 +453,8 @@ static HRESULT STDMETHODCALLTYPE bridge_create_placed_resource1(
                 default_props.CreationNodeMask = hdesc.Properties.CreationNodeMask;
                 default_props.VisibleNodeMask = hdesc.Properties.VisibleNodeMask;
                 if (InterlockedCompareExchange(&g_rtx_logged_placed_fallback, 1, 0) == 0) {
-                    char buf[192];
-                    snprintf(buf, sizeof buf,
-                             "[LeviWineBridge] GPTK 4 RTX redirected non-DEFAULT placed AS (heapType=%u) -> committed DEFAULT\n",
-                             (unsigned int)hdesc.Properties.Type);
-                    rtx_log_line(buf);
+                    levi_logf("[LeviWineBridge] GPTK 4 RTX redirected non-DEFAULT placed AS (heapType=%u) -> committed DEFAULT\n",
+                              (unsigned int)hdesc.Properties.Type);
                 }
                 return committed2(self, &default_props, D3D12_HEAP_FLAG_NONE, desc,
                                   initial_state, optimized_clear_value, NULL, riid, resource);
@@ -608,16 +472,16 @@ static void rtx_hook_device_vtable(IUnknown *obj) {
     if (SUCCEEDED(obj->lpVtbl->QueryInterface(obj, &LEVI_IID_ID3D12Device, (void **)&dev)) && dev) {
         PVOID volatile *vtbl = *(PVOID volatile **)dev;
         if (vtbl) {
-            if (rtx_patch_pointer_slot(&vtbl[27], (PVOID)&bridge_create_committed_resource,
-                                       (PVOID volatile *)&g_orig_create_committed)) {
+            if (levi_patch_ptr_slot(&vtbl[27], (PVOID)&bridge_create_committed_resource,
+                                    (PVOID volatile *)&g_orig_create_committed)) {
                 hooked_mask |= 1ul << 0;
             }
-            if (rtx_patch_pointer_slot(&vtbl[28], (PVOID)&bridge_create_heap,
-                                       (PVOID volatile *)&g_orig_create_heap)) {
+            if (levi_patch_ptr_slot(&vtbl[28], (PVOID)&bridge_create_heap,
+                                    (PVOID volatile *)&g_orig_create_heap)) {
                 hooked_mask |= 1ul << 1;
             }
-            if (rtx_patch_pointer_slot(&vtbl[29], (PVOID)&bridge_create_placed_resource,
-                                       (PVOID volatile *)&g_orig_create_placed)) {
+            if (levi_patch_ptr_slot(&vtbl[29], (PVOID)&bridge_create_placed_resource,
+                                    (PVOID volatile *)&g_orig_create_placed)) {
                 hooked_mask |= 1ul << 2;
             }
         }
@@ -628,12 +492,12 @@ static void rtx_hook_device_vtable(IUnknown *obj) {
     if (SUCCEEDED(obj->lpVtbl->QueryInterface(obj, &LEVI_IID_ID3D12Device4, (void **)&dev4)) && dev4) {
         PVOID volatile *vtbl4 = *(PVOID volatile **)dev4;
         if (vtbl4) {
-            if (rtx_patch_pointer_slot(&vtbl4[53], (PVOID)&bridge_create_committed_resource1,
-                                       (PVOID volatile *)&g_orig_create_committed1)) {
+            if (levi_patch_ptr_slot(&vtbl4[53], (PVOID)&bridge_create_committed_resource1,
+                                    (PVOID volatile *)&g_orig_create_committed1)) {
                 hooked_mask |= 1ul << 3;
             }
-            if (rtx_patch_pointer_slot(&vtbl4[54], (PVOID)&bridge_create_heap1,
-                                       (PVOID volatile *)&g_orig_create_heap1)) {
+            if (levi_patch_ptr_slot(&vtbl4[54], (PVOID)&bridge_create_heap1,
+                                    (PVOID volatile *)&g_orig_create_heap1)) {
                 hooked_mask |= 1ul << 4;
             }
         }
@@ -644,12 +508,12 @@ static void rtx_hook_device_vtable(IUnknown *obj) {
     if (SUCCEEDED(obj->lpVtbl->QueryInterface(obj, &LEVI_IID_ID3D12Device8, (void **)&dev8)) && dev8) {
         PVOID volatile *vtbl8 = *(PVOID volatile **)dev8;
         if (vtbl8) {
-            if (rtx_patch_pointer_slot(&vtbl8[69], (PVOID)&bridge_create_committed_resource2,
-                                       (PVOID volatile *)&g_orig_create_committed2)) {
+            if (levi_patch_ptr_slot(&vtbl8[69], (PVOID)&bridge_create_committed_resource2,
+                                    (PVOID volatile *)&g_orig_create_committed2)) {
                 hooked_mask |= 1ul << 5;
             }
-            if (rtx_patch_pointer_slot(&vtbl8[70], (PVOID)&bridge_create_placed_resource1,
-                                       (PVOID volatile *)&g_orig_create_placed1)) {
+            if (levi_patch_ptr_slot(&vtbl8[70], (PVOID)&bridge_create_placed_resource1,
+                                    (PVOID volatile *)&g_orig_create_placed1)) {
                 hooked_mask |= 1ul << 6;
             }
         }
@@ -657,11 +521,7 @@ static void rtx_hook_device_vtable(IUnknown *obj) {
     }
 
     if (hooked_mask && InterlockedCompareExchange(&g_rtx_logged_vtable, 1, 0) == 0) {
-        char buf[160];
-        snprintf(buf, sizeof buf,
-                 "[LeviWineBridge] GPTK 4 RTX device vtable hooked (slots=0x%lx)\n",
-                 hooked_mask);
-        rtx_log_line(buf);
+        levi_logf("[LeviWineBridge] GPTK 4 RTX device vtable hooked (slots=0x%lx)\n", hooked_mask);
     }
 }
 
@@ -692,12 +552,12 @@ static int rtx_try_hook_d3d12(HMODULE mod) {
     size_t next_off = 0;
     if (!levi_find_d3d12_create_device_slot(code, 160, &disp, &next_off)) return 0;
     PVOID volatile *slot = (PVOID volatile *)(code + next_off + (ptrdiff_t)disp);
-    if (!rtx_patch_pointer_slot(slot, (PVOID)&bridge_d3d12_create_device,
-                                (PVOID volatile *)&g_orig_d3d12_create_device)) {
+    if (!levi_patch_ptr_slot(slot, (PVOID)&bridge_d3d12_create_device,
+                             (PVOID volatile *)&g_orig_d3d12_create_device)) {
         return 0;
     }
     if (InterlockedCompareExchange(&g_rtx_d3d12_hooked, 1, 0) == 0) {
-        rtx_log_line("[LeviWineBridge] GPTK 4 RTX heap hook armed\n");
+        levi_log("[LeviWineBridge] GPTK 4 RTX heap hook armed\n");
     }
     return 1;
 }
@@ -719,26 +579,28 @@ static void rtx_ensure_watcher(void) {
 }
 
 static VOID CALLBACK rtx_dll_notification(ULONG reason,
-                                          const LeviRtxLdrDllNotificationData *data,
+                                          const LeviLdrDllNotificationData *data,
                                           PVOID context) {
     (void)context;
-    if (reason != 1u || !data) return;
-    const LeviRtxUnicodeString *base_name = data->Loaded.BaseDllName;
-    const LeviRtxUnicodeString *full_name = data->Loaded.FullDllName;
-    const wchar_t *probe = (base_name && base_name->Buffer) ? base_name->Buffer
-                         : (full_name && full_name->Buffer) ? full_name->Buffer : NULL;
-    if (!probe || !levi_rtx_is_d3d12_dll(probe)) return;
+    if (reason != LEVI_LDR_DLL_NOTIFICATION_REASON_LOADED || !data) return;
+    wchar_t name_buf[260];
+    levi_copy_unicode_string(data->Loaded.BaseDllName, name_buf, sizeof name_buf / sizeof name_buf[0]);
+    int match = name_buf[0] && levi_rtx_is_d3d12_dll(name_buf);
+    if (!match) {
+        levi_copy_unicode_string(data->Loaded.FullDllName, name_buf, sizeof name_buf / sizeof name_buf[0]);
+        match = name_buf[0] && levi_rtx_is_d3d12_dll(name_buf);
+    }
+    if (!match) return;
     HMODULE mod = (HMODULE)data->Loaded.DllBase;
     if (!rtx_try_hook_d3d12(mod)) {
         rtx_ensure_watcher();
     }
 }
 
-static int start_gptk4_rtx_fix(HMODULE selfModule) {
-    (void)selfModule;
+int start_gptk4_rtx_fix(HMODULE self_module) {
+    (void)self_module;
     /* Strictly Wine-only: completely inert on native Windows. */
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (!ntdll || !GetProcAddress(ntdll, "wine_get_version")) return 0;
+    if (!levi_is_wine()) return 0;
 
     char override_buf[16] = {0};
     char dxr_buf[16] = {0};
@@ -758,9 +620,7 @@ static int start_gptk4_rtx_fix(HMODULE selfModule) {
         return 1;
     }
 
-    LeviRtxLdrRegisterDllNotificationFn reg_fn =
-        (LeviRtxLdrRegisterDllNotificationFn)(void *)GetProcAddress(ntdll, "LdrRegisterDllNotification");
-    if (reg_fn && reg_fn(0, rtx_dll_notification, NULL, &g_rtx_ldr_cookie) == 0) {
+    if (levi_register_dll_notification(rtx_dll_notification, NULL, &g_rtx_ldr_cookie)) {
         if (existing) rtx_ensure_watcher();
         return 1;
     }
@@ -769,5 +629,4 @@ static int start_gptk4_rtx_fix(HMODULE selfModule) {
     return 1;
 }
 
-#endif /* LEVI_GPTK4_RTX_FIX_PURE_TEST */
-#endif /* LEVI_WINE_BRIDGE_GPTK4_RTX_FIX_H */
+#endif /* defined(_WIN32) && !defined(LEVI_UNIT_TEST) */

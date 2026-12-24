@@ -19,7 +19,7 @@ p.add_argument('--output', required=True, type=Path)
 p.add_argument('--client', type=Path, help='Alternate client artifact for regression comparison')
 args = p.parse_args()
 root = Path(__file__).resolve().parents[1]
-source = Path(__file__).resolve().parent
+source = Path(__file__).resolve().parent / 'fixtures'
 output = args.output.resolve()
 output.mkdir(parents=True, exist_ok=True)
 cc = shlex.split(args.compiler) + ['-O2']
@@ -27,7 +27,10 @@ subprocess.run(cc + ['-shared', str(source/'fixture_api.c'), str(source/'fixture
 subprocess.run(cc + ['-shared', '-fno-builtin', str(source/'fixture_runtime.c'), str(output/'fixture_api.lib'), '-o', str(output/'xgameruntime.dll')], check=True)
 subprocess.run(cc + ['-shared', str(source/'fixture_preloader.c'), '-o', str(output/'PreLoader.dll')], check=True)
 subprocess.run(cc + [str(source/'fixture_main.c'), '-lshell32', '-lcomdlg32', '-lole32', '-o', str(output/'fixture.exe')], check=True)
-shutil.copyfile(args.client or root/'dist/LeviWineBridge.dll', output/'LeviWineBridge.dll')
+default_client = root/'bin/LeviClient/LeviWineBridge.dll'
+if not default_client.exists():
+    default_client = root/'dist/LeviWineBridge.dll'
+shutil.copyfile(args.client or default_client, output/'LeviWineBridge.dll')
 
 mode, received = 'accepted', []
 class Handler(BaseHTTPRequestHandler):

@@ -1,12 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-#ifndef LEVI_WINE_BRIDGE_FONT_FIX_H
-#define LEVI_WINE_BRIDGE_FONT_FIX_H
+#if defined(_WIN32) && !defined(LEVI_UNIT_TEST)
+
+#include "compat/font_fix.h"
+#include "common/win_utils.h"
+
+#include <stdio.h>
+#include <string.h>
 
 static DWORD WINAPI font_fix_thread(void *unused) {
     (void)unused;
-    HMODULE pinned = NULL;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                       (LPCWSTR)&font_fix_thread, &pinned);
+    (void)levi_pin_self((const void *)&font_fix_thread);
 
     const WCHAR *dst = L"C:\\Windows\\Fonts\\msyh.ttc";
     if (GetFileAttributesW(dst) != INVALID_FILE_ATTRIBUTES) {
@@ -57,10 +60,9 @@ static DWORD WINAPI font_fix_thread(void *unused) {
     return 0;
 }
 
-static int start_font_fix(void) {
+int start_font_fix(void) {
     /* Strictly Wine-only: completely inert on native Windows. */
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (!ntdll || !GetProcAddress(ntdll, "wine_get_version")) return 0;
+    if (!levi_is_wine()) return 0;
 
     char flag[16];
     DWORD n = GetEnvironmentVariableA("LEVI_WINE_FONT_FIX", flag, sizeof flag);
@@ -72,4 +74,4 @@ static int start_font_fix(void) {
     return 1;
 }
 
-#endif
+#endif /* defined(_WIN32) && !defined(LEVI_UNIT_TEST) */

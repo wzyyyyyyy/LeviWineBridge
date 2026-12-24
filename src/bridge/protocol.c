@@ -1,10 +1,7 @@
-#ifndef LEVI_CLIENT_PROTOCOL_H
-#define LEVI_CLIENT_PROTOCOL_H
-#include <stddef.h>
-#include <wchar.h>
+/* SPDX-License-Identifier: GPL-3.0-only */
+#include "bridge/protocol.h"
 
-/* Only the known XGR device-code prompt is forwarded, never arbitrary dialog text. */
-static int levi_device_code(const wchar_t *text, char code[9]) {
+int levi_device_code(const wchar_t *text, char code[9]) {
     const wchar_t *start = text ? wcsstr(text, L"enter the code") : NULL;
     if (!start) return 0;
     start += wcslen(L"enter the code");
@@ -18,4 +15,3 @@ static int levi_device_code(const wchar_t *text, char code[9]) {
     code[8] = 0;
     return 1;
 }
-#endif

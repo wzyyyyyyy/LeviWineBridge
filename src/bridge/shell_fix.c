@@ -1,46 +1,21 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-#ifndef LEVI_WINE_BRIDGE_SHELL_FIX_H
-#define LEVI_WINE_BRIDGE_SHELL_FIX_H
+#include "bridge/shell_fix.h"
+#include "common/json_utils.h"
+#include "common/str_utils.h"
 
-#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <wchar.h>
 
 /* ---------------- Pure helpers (unit-testable on host) ---------------- */
 
-static int levi_wascii_tolower(wchar_t c) {
-    return (c >= L'A' && c <= L'Z') ? (int)(c - L'A' + L'a') : (int)c;
-}
-
-static int levi_wstr_ieq(const wchar_t *a, const wchar_t *b) {
-    if (!a || !b) return 0;
-    while (*a && *b) {
-        if (levi_wascii_tolower(*a) != levi_wascii_tolower(*b)) return 0;
-        ++a;
-        ++b;
-    }
-    return *a == 0 && *b == 0;
-}
-
-static int levi_wstr_iprefix(const wchar_t *s, const wchar_t *prefix) {
-    if (!s || !prefix) return 0;
-    while (*prefix) {
-        if (levi_wascii_tolower(*s) != levi_wascii_tolower(*prefix)) return 0;
-        ++s;
-        ++prefix;
-    }
-    return 1;
-}
-
-static int levi_shell_is_open_verb(const wchar_t *verb) {
+int levi_shell_is_open_verb(const wchar_t *verb) {
     if (!verb || !verb[0]) return 1;
-    return levi_wstr_ieq(verb, L"open") || levi_wstr_ieq(verb, L"explore");
+    return levi_wide_ieq(verb, L"open") || levi_wide_ieq(verb, L"explore");
 }
 
-static int levi_shell_is_explorer_exe(const wchar_t *path) {
+int levi_shell_is_explorer_exe(const wchar_t *path) {
     if (!path) return 0;
     while (*path == L' ' || *path == L'\t') ++path;
     wchar_t buf[512];
@@ -57,23 +32,17 @@ static int levi_shell_is_explorer_exe(const wchar_t *path) {
         while (len > 0 && (buf[len - 1] == L' ' || buf[len - 1] == L'\t')) --len;
     }
     buf[len] = 0;
-    const wchar_t *base = buf;
-    for (const wchar_t *p = buf; *p; ++p) {
-        if (*p == L'\\' || *p == L'/') base = p + 1;
-    }
-    return levi_wstr_ieq(base, L"explorer") || levi_wstr_ieq(base, L"explorer.exe");
+    const wchar_t *base = levi_wide_basename(buf);
+    return levi_wide_ieq(base, L"explorer") || levi_wide_ieq(base, L"explorer.exe");
 }
 
-static int levi_shell_is_cmd_exe(const wchar_t *path) {
+static int shell_is_cmd_exe(const wchar_t *path) {
     if (!path) return 0;
-    const wchar_t *base = path;
-    for (const wchar_t *p = path; *p; ++p) {
-        if (*p == L'\\' || *p == L'/') base = p + 1;
-    }
-    return levi_wstr_ieq(base, L"cmd") || levi_wstr_ieq(base, L"cmd.exe");
+    const wchar_t *base = levi_wide_basename(path);
+    return levi_wide_ieq(base, L"cmd") || levi_wide_ieq(base, L"cmd.exe");
 }
 
-static int levi_shell_copy_unquoted(const wchar_t *src, wchar_t *out, size_t out_cap) {
+static int shell_copy_unquoted(const wchar_t *src, wchar_t *out, size_t out_cap) {
     if (!src || !out || out_cap < 2) return 0;
     while (*src == L' ' || *src == L'\t') ++src;
     if (!*src) return 0;
@@ -96,33 +65,34 @@ static int levi_shell_copy_unquoted(const wchar_t *src, wchar_t *out, size_t out
     return 1;
 }
 
-static int levi_shell_parse_explorer_args(const wchar_t *args, wchar_t *out_path, size_t out_cap, int *out_reveal) {
+int levi_shell_parse_explorer_args(const wchar_t *args, wchar_t *out_path, size_t out_cap, int *out_reveal) {
     if (!args || !out_path || out_cap < 2 || !out_reveal) return 0;
     *out_reveal = 0;
     const wchar_t *p = args;
     for (;;) {
         while (*p == L' ' || *p == L'\t' || *p == L',') ++p;
         if (!*p) return 0;
-        if (levi_wstr_iprefix(p, L"/desktop") || levi_wstr_iprefix(p, L"/idlist")) return 0;
-        if (levi_wstr_iprefix(p, L"/select,")) {
+        if (levi_wide_iprefix(p, L"/desktop") || levi_wide_iprefix(p, L"/idlist")) return 0;
+        if (levi_wide_iprefix(p, L"/select,")) {
             p += 8;
             *out_reveal = 1;
             break;
         }
-        if (levi_wstr_iprefix(p, L"/select") && (p[7] == L' ' || p[7] == L'\t')) {
+        if (levi_wide_iprefix(p, L"/select") && (p[7] == L' ' || p[7] == L'\t')) {
             p += 7;
             *out_reveal = 1;
             break;
         }
-        if (levi_wstr_iprefix(p, L"/root,")) {
+        if (levi_wide_iprefix(p, L"/root,")) {
             p += 6;
             continue;
         }
-        if (levi_wstr_iprefix(p, L"/separate") && (p[9] == 0 || p[9] == L' ' || p[9] == L'\t' || p[9] == L',')) {
+        if (levi_wide_iprefix(p, L"/separate") &&
+            (p[9] == 0 || p[9] == L' ' || p[9] == L'\t' || p[9] == L',')) {
             p += 9;
             continue;
         }
-        if ((p[0] == L'/') && (levi_wascii_tolower(p[1]) == 'e' || levi_wascii_tolower(p[1]) == 'n') &&
+        if ((p[0] == L'/') && (levi_wascii_tolower(p[1]) == L'e' || levi_wascii_tolower(p[1]) == L'n') &&
             (p[2] == 0 || p[2] == L' ' || p[2] == L'\t' || p[2] == L',')) {
             p += 2;
             continue;
@@ -130,12 +100,12 @@ static int levi_shell_parse_explorer_args(const wchar_t *args, wchar_t *out_path
         if (p[0] == L'/') return 0;
         break;
     }
-    if (!levi_shell_copy_unquoted(p, out_path, out_cap)) return 0;
-    if (levi_wstr_iprefix(out_path, L"shell:") || levi_wstr_iprefix(out_path, L"::{")) return 0;
+    if (!shell_copy_unquoted(p, out_path, out_cap)) return 0;
+    if (levi_wide_iprefix(out_path, L"shell:") || levi_wide_iprefix(out_path, L"::{")) return 0;
     return 1;
 }
 
-static const wchar_t *levi_shell_next_token(const wchar_t *p, wchar_t *tok, size_t tok_cap) {
+static const wchar_t *shell_next_token(const wchar_t *p, wchar_t *tok, size_t tok_cap) {
     if (!p || !tok || tok_cap < 2) return NULL;
     while (*p == L' ' || *p == L'\t') ++p;
     if (!*p) return NULL;
@@ -157,32 +127,32 @@ static const wchar_t *levi_shell_next_token(const wchar_t *p, wchar_t *tok, size
     return p;
 }
 
-static int levi_shell_has_shell_metachars(const wchar_t *s) {
+static int shell_has_metachars(const wchar_t *s) {
     for (; s && *s; ++s) {
         if (*s == L'|' || *s == L'&' || *s == L'>' || *s == L'<' || *s == L';') return 1;
     }
     return 0;
 }
 
-static int levi_shell_parse_cmdline_explorer(const wchar_t *cmdline, wchar_t *out_path, size_t out_cap, int *out_reveal) {
+int levi_shell_parse_cmdline_explorer(const wchar_t *cmdline, wchar_t *out_path, size_t out_cap, int *out_reveal) {
     if (!cmdline || !out_path || out_cap < 2 || !out_reveal) return 0;
     wchar_t exe[512];
-    const wchar_t *rest = levi_shell_next_token(cmdline, exe, sizeof exe / sizeof exe[0]);
+    const wchar_t *rest = shell_next_token(cmdline, exe, sizeof exe / sizeof exe[0]);
     if (!rest) return 0;
     if (levi_shell_is_explorer_exe(exe)) {
         return levi_shell_parse_explorer_args(rest, out_path, out_cap, out_reveal);
     }
-    if (levi_shell_is_cmd_exe(exe)) {
-        if (levi_shell_has_shell_metachars(rest)) return 0;
+    if (shell_is_cmd_exe(exe)) {
+        if (shell_has_metachars(rest)) return 0;
         wchar_t flag[64], sub[512];
-        const wchar_t *p = levi_shell_next_token(rest, flag, sizeof flag / sizeof flag[0]);
-        if (!p || !levi_wstr_ieq(flag, L"/c")) return 0;
-        p = levi_shell_next_token(p, sub, sizeof sub / sizeof sub[0]);
+        const wchar_t *p = shell_next_token(rest, flag, sizeof flag / sizeof flag[0]);
+        if (!p || !levi_wide_ieq(flag, L"/c")) return 0;
+        p = shell_next_token(p, sub, sizeof sub / sizeof sub[0]);
         if (!p) return 0;
         if (levi_shell_is_explorer_exe(sub)) {
             return levi_shell_parse_explorer_args(p, out_path, out_cap, out_reveal);
         }
-        if (levi_wstr_ieq(sub, L"start")) {
+        if (levi_wide_ieq(sub, L"start")) {
             /* Skip optional window title ("") and /flags before the target path. */
             for (;;) {
                 while (*p == L' ' || *p == L'\t') ++p;
@@ -193,20 +163,20 @@ static int levi_shell_parse_cmdline_explorer(const wchar_t *cmdline, wchar_t *ou
                 }
                 if (p[0] == L'/') {
                     wchar_t skip[64];
-                    p = levi_shell_next_token(p, skip, sizeof skip / sizeof skip[0]);
+                    p = shell_next_token(p, skip, sizeof skip / sizeof skip[0]);
                     if (!p) return 0;
                     continue;
                 }
                 break;
             }
             *out_reveal = 0;
-            return levi_shell_copy_unquoted(p, out_path, out_cap);
+            return shell_copy_unquoted(p, out_path, out_cap);
         }
     }
     return 0;
 }
 
-static int levi_shell_parse_endpoint(const char *url, unsigned short *port_out, char *path_out, size_t path_cap) {
+int levi_shell_parse_endpoint(const char *url, unsigned short *port_out, char *path_out, size_t path_cap) {
     const char *prefix = "http://127.0.0.1:";
     size_t plen = strlen(prefix);
     if (!url || strncmp(url, prefix, plen) != 0) return 0;
@@ -220,142 +190,9 @@ static int levi_shell_parse_endpoint(const char *url, unsigned short *port_out, 
     return 1;
 }
 
-static int levi_json_append_raw(char *dst, size_t cap, size_t *pos, const char *s) {
-    size_t len = strlen(s);
-    if (*pos + len >= cap) return 0;
-    memcpy(dst + *pos, s, len);
-    *pos += len;
-    dst[*pos] = 0;
-    return 1;
-}
-
-static int levi_json_append_escaped(char *dst, size_t cap, size_t *pos, const char *src) {
-    if (!src) return 1;
-    for (const unsigned char *p = (const unsigned char *)src; *p; ++p) {
-        unsigned char c = *p;
-        const char *esc = NULL;
-        char ubuf[7];
-        if (c == '"') esc = "\\\"";
-        else if (c == '\\') esc = "\\\\";
-        else if (c == '\b') esc = "\\b";
-        else if (c == '\f') esc = "\\f";
-        else if (c == '\n') esc = "\\n";
-        else if (c == '\r') esc = "\\r";
-        else if (c == '\t') esc = "\\t";
-        else if (c < 0x20) {
-            snprintf(ubuf, sizeof ubuf, "\\u%04x", (unsigned)c);
-            esc = ubuf;
-        }
-        if (esc) {
-            if (!levi_json_append_raw(dst, cap, pos, esc)) return 0;
-        } else {
-            if (*pos + 1 >= cap) return 0;
-            dst[(*pos)++] = (char)c;
-            dst[*pos] = 0;
-        }
-    }
-    return 1;
-}
-
-static int levi_hex_digit(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static int levi_utf8_encode(uint32_t cp, char *dst, size_t cap, size_t *pos) {
-    if (cp <= 0x7F) {
-        if (*pos + 1 >= cap) return 0;
-        dst[(*pos)++] = (char)cp;
-    } else if (cp <= 0x7FF) {
-        if (*pos + 2 >= cap) return 0;
-        dst[(*pos)++] = (char)(0xC0 | (cp >> 6));
-        dst[(*pos)++] = (char)(0x80 | (cp & 0x3F));
-    } else if (cp <= 0xFFFF) {
-        if (*pos + 3 >= cap) return 0;
-        dst[(*pos)++] = (char)(0xE0 | (cp >> 12));
-        dst[(*pos)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        dst[(*pos)++] = (char)(0x80 | (cp & 0x3F));
-    } else if (cp <= 0x10FFFF) {
-        if (*pos + 4 >= cap) return 0;
-        dst[(*pos)++] = (char)(0xF0 | (cp >> 18));
-        dst[(*pos)++] = (char)(0x80 | ((cp >> 12) & 0x3F));
-        dst[(*pos)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        dst[(*pos)++] = (char)(0x80 | (cp & 0x3F));
-    } else {
-        return 0;
-    }
-    dst[*pos] = 0;
-    return 1;
-}
-
-static const char *levi_json_skip_ws(const char *p) {
-    while (p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
-    return p;
-}
-
-static const char *levi_json_read_string(const char *p, char *out, size_t cap) {
-    p = levi_json_skip_ws(p);
-    if (!p || *p != '"') return NULL;
-    ++p;
-    size_t pos = 0;
-    if (cap == 0) return NULL;
-    out[0] = 0;
-    while (*p && *p != '"') {
-        if (*p == '\\') {
-            ++p;
-            if (!*p) return NULL;
-            char ch = 0;
-            switch (*p) {
-            case '"': ch = '"'; break;
-            case '\\': ch = '\\'; break;
-            case '/': ch = '/'; break;
-            case 'b': ch = '\b'; break;
-            case 'f': ch = '\f'; break;
-            case 'n': ch = '\n'; break;
-            case 'r': ch = '\r'; break;
-            case 't': ch = '\t'; break;
-            case 'u': {
-                int h0 = levi_hex_digit(p[1]), h1 = levi_hex_digit(p[2]),
-                    h2 = levi_hex_digit(p[3]), h3 = levi_hex_digit(p[4]);
-                if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) return NULL;
-                uint32_t cp = (uint32_t)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
-                p += 5;
-                if (cp >= 0xD800 && cp <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
-                    int l0 = levi_hex_digit(p[2]), l1 = levi_hex_digit(p[3]),
-                        l2 = levi_hex_digit(p[4]), l3 = levi_hex_digit(p[5]);
-                    if (l0 >= 0 && l1 >= 0 && l2 >= 0 && l3 >= 0) {
-                        uint32_t lo = (uint32_t)((l0 << 12) | (l1 << 8) | (l2 << 4) | l3);
-                        if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
-                            p += 6;
-                        }
-                    }
-                }
-                if (!levi_utf8_encode(cp, out, cap, &pos)) return NULL;
-                continue;
-            }
-            default:
-                return NULL;
-            }
-            if (pos + 1 >= cap) return NULL;
-            out[pos++] = ch;
-            out[pos] = 0;
-            ++p;
-        } else {
-            if (pos + 1 >= cap) return NULL;
-            out[pos++] = *p++;
-            out[pos] = 0;
-        }
-    }
-    if (*p != '"') return NULL;
-    return p + 1;
-}
-
-static int levi_json_parse_dialog_response(const char *json, int *out_cancelled,
-                                           char *path_buf, size_t buf_cap,
-                                           size_t *offsets, int max_paths, int *out_count) {
+int levi_json_parse_dialog_response(const char *json, int *out_cancelled,
+                                    char *path_buf, size_t buf_cap,
+                                    size_t *offsets, int max_paths, int *out_count) {
     if (!json || !out_cancelled || !path_buf || !offsets || !out_count) return 0;
     *out_cancelled = 1;
     *out_count = 0;
@@ -431,7 +268,11 @@ static int levi_json_parse_dialog_response(const char *json, int *out_cancelled,
     }
 }
 
-#ifndef LEVI_SHELL_FIX_PURE_TEST
+/* ---------------- Win32 / Wine runtime implementation ---------------- */
+#if defined(_WIN32) && !defined(LEVI_UNIT_TEST)
+
+#include "common/pe_hook.h"
+#include "common/win_utils.h"
 
 #include <commdlg.h>
 #include <shellapi.h>
@@ -469,50 +310,47 @@ static int shell_bridge_configured;
 static WineGetUnixFileNameFn wine_to_unix_fn;
 static WineGetDosFileNameFn wine_to_dos_fn;
 
-static ShellExecuteWFn real_shell_execute_w;
-static ShellExecuteAFn real_shell_execute_a;
-static ShellExecuteExWFn real_shell_execute_ex_w;
-static ShellExecuteExAFn real_shell_execute_ex_a;
-static SHOpenFolderAndSelectItemsFn real_sh_open_folder;
-static CreateProcessWFn real_create_process_w;
-static CreateProcessAFn real_create_process_a;
-static WinExecFn real_win_exec;
-static GetOpenFileNameWFn real_get_open_file_name_w;
-static GetOpenFileNameAFn real_get_open_file_name_a;
-static GetSaveFileNameWFn real_get_save_file_name_w;
-static GetSaveFileNameAFn real_get_save_file_name_a;
-static SHBrowseForFolderWFn real_sh_browse_for_folder_w;
-static SHBrowseForFolderAFn real_sh_browse_for_folder_a;
+static ShellExecuteWFn volatile real_shell_execute_w;
+static ShellExecuteAFn volatile real_shell_execute_a;
+static ShellExecuteExWFn volatile real_shell_execute_ex_w;
+static ShellExecuteExAFn volatile real_shell_execute_ex_a;
+static SHOpenFolderAndSelectItemsFn volatile real_sh_open_folder;
+static CreateProcessWFn volatile real_create_process_w;
+static CreateProcessAFn volatile real_create_process_a;
+static WinExecFn volatile real_win_exec;
+static GetOpenFileNameWFn volatile real_get_open_file_name_w;
+static GetOpenFileNameAFn volatile real_get_open_file_name_a;
+static GetSaveFileNameWFn volatile real_get_save_file_name_w;
+static GetSaveFileNameAFn volatile real_get_save_file_name_a;
+static SHBrowseForFolderWFn volatile real_sh_browse_for_folder_w;
+static SHBrowseForFolderAFn volatile real_sh_browse_for_folder_a;
 
 static int shell_wide_to_utf8(const WCHAR *w, char *out, int out_cap) {
     if (!w || !out || out_cap <= 0) return 0;
     out[0] = 0;
     if (!w[0]) return 1;
-    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, out_cap, NULL, NULL);
-    return n > 0;
+    return WideCharToMultiByte(CP_UTF8, 0, w, -1, out, out_cap, NULL, NULL) > 0;
 }
 
 static int shell_utf8_to_wide(const char *s, WCHAR *out, int out_cap) {
     if (!s || !out || out_cap <= 0) return 0;
     out[0] = 0;
     if (!s[0]) return 1;
-    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, out, out_cap);
-    return n > 0;
+    return MultiByteToWideChar(CP_UTF8, 0, s, -1, out, out_cap) > 0;
 }
 
 static int shell_ansi_to_wide(const char *s, WCHAR *out, int out_cap) {
     if (!s || !out || out_cap <= 0) return 0;
     out[0] = 0;
     if (!s[0]) return 1;
-    int n = MultiByteToWideChar(CP_ACP, 0, s, -1, out, out_cap);
-    return n > 0;
+    return MultiByteToWideChar(CP_ACP, 0, s, -1, out, out_cap) > 0;
 }
 
 static int shell_resolve_full_path_w(const WCHAR *file, const WCHAR *dir, WCHAR *out, DWORD out_cap) {
     if (!file || !file[0] || !out || out_cap < 4) return 0;
     /* Ignore URLs and shell namespaces. */
-    if (wcsstr(file, L"://") || levi_wstr_iprefix(file, L"mailto:") ||
-        levi_wstr_iprefix(file, L"shell:") || levi_wstr_iprefix(file, L"::{")) {
+    if (wcsstr(file, L"://") || levi_wide_iprefix(file, L"mailto:") ||
+        levi_wide_iprefix(file, L"shell:") || levi_wide_iprefix(file, L"::{")) {
         return 0;
     }
     WCHAR combined[4096];
@@ -593,51 +431,8 @@ static int shell_http_post(const char *action, const char *body,
     char full_path[200];
     int plen = snprintf(full_path, sizeof full_path, "%s/%s", shell_bridge_base_path, action);
     if (plen <= 0 || plen >= (int)sizeof full_path) return 0;
-
-    WCHAR wpath[200], wtoken[96], headers[192];
-    if (!shell_utf8_to_wide(full_path, wpath, (int)(sizeof wpath / sizeof wpath[0]))) return 0;
-    if (!shell_utf8_to_wide(shell_bridge_token, wtoken, (int)(sizeof wtoken / sizeof wtoken[0]))) return 0;
-    _snwprintf(headers, sizeof headers / sizeof headers[0],
-               L"Authorization: Bearer %ls\r\nContent-Type: application/json\r\n", wtoken);
-    headers[(sizeof headers / sizeof headers[0]) - 1] = 0;
-
-    HINTERNET session = WinHttpOpen(L"LeviWineBridge/0.2", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
-    if (!session) return 0;
-    WinHttpSetTimeouts(session, 1500, 1500, 3000, (int)recv_timeout_ms);
-    HINTERNET conn = WinHttpConnect(session, L"127.0.0.1", (INTERNET_PORT)shell_bridge_port, 0);
-    HINTERNET req = conn ? WinHttpOpenRequest(conn, L"POST", wpath, NULL, NULL, NULL, 0) : NULL;
-
-    int ok = 0;
-    DWORD body_len = (DWORD)strlen(body);
-    if (req &&
-        WinHttpSendRequest(req, headers, (DWORD)wcslen(headers), (LPVOID)body, body_len, body_len, 0) &&
-        WinHttpReceiveResponse(req, NULL)) {
-        DWORD status = 0, sz = sizeof status;
-        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &sz, NULL) &&
-            status == 200) {
-            ok = 1;
-            if (resp_buf && resp_cap > 0) {
-                size_t total = 0;
-                resp_buf[0] = 0;
-                for (;;) {
-                    DWORD avail = 0;
-                    if (!WinHttpQueryDataAvailable(req, &avail) || avail == 0) break;
-                    if (total + avail >= resp_cap) {
-                        ok = 0;
-                        break;
-                    }
-                    DWORD got = 0;
-                    if (!WinHttpReadData(req, resp_buf + total, avail, &got) || got == 0) break;
-                    total += got;
-                    resp_buf[total] = 0;
-                }
-            }
-        }
-    }
-    if (req) WinHttpCloseHandle(req);
-    if (conn) WinHttpCloseHandle(conn);
-    WinHttpCloseHandle(session);
-    return ok;
+    return levi_http_post_loopback(shell_bridge_port, full_path, shell_bridge_token,
+                                   body, resp_buf, resp_cap, 1500, recv_timeout_ms);
 }
 
 static int shell_fallback_winebrowser(const WCHAR *dos_dir) {
@@ -675,7 +470,8 @@ static int shell_open_native(const WCHAR *dos_path, int reveal) {
             built = 0;
         }
         if (built) {
-            built = levi_json_append_raw(body, sizeof body, &pos, reveal ? "\"reveal\":true}" : "\"reveal\":false}");
+            built = levi_json_append_raw(body, sizeof body, &pos,
+                                         reveal ? "\"reveal\":true}" : "\"reveal\":false}");
         }
         if (built && shell_http_post("open", body, NULL, 0, 2500)) {
             return 1;
@@ -688,7 +484,8 @@ static int shell_open_native(const WCHAR *dos_path, int reveal) {
     return 0;
 }
 
-static int shell_try_handle_shellexec_w(const WCHAR *verb, const WCHAR *file, const WCHAR *params, const WCHAR *dir) {
+static int shell_try_handle_shellexec_w(const WCHAR *verb, const WCHAR *file,
+                                        const WCHAR *params, const WCHAR *dir) {
     if (!file || !file[0]) return 0;
     WCHAR target[4096];
     int reveal = 0;
@@ -766,7 +563,8 @@ static BOOL WINAPI bridge_shell_execute_ex_a(SHELLEXECUTEINFOA *info) {
 static HRESULT WINAPI bridge_sh_open_folder(PCIDLIST_ABSOLUTE pidl_folder, UINT cidl,
                                             PCUITEMID_CHILD_ARRAY apidl, DWORD flags) {
     HMODULE shell32 = GetModuleHandleW(L"shell32.dll");
-    SHGetPathFromIDListWFn get_path = shell32 ? (SHGetPathFromIDListWFn)(void *)GetProcAddress(shell32, "SHGetPathFromIDListW") : NULL;
+    SHGetPathFromIDListWFn get_path =
+        shell32 ? (SHGetPathFromIDListWFn)(void *)GetProcAddress(shell32, "SHGetPathFromIDListW") : NULL;
     if (get_path && pidl_folder) {
         WCHAR target[4096];
         int handled = 0;
@@ -779,11 +577,13 @@ static HRESULT WINAPI bridge_sh_open_folder(PCIDLIST_ABSOLUTE pidl_folder, UINT 
                     if (get_path(full_pidl, target)) {
                         handled = shell_open_native(target, 1);
                     }
-                    if (il_free) il_free(full_pidl);
-                    else {
+                    if (il_free) {
+                        il_free(full_pidl);
+                    } else {
                         HMODULE ole32 = GetModuleHandleW(L"ole32.dll");
                         typedef void (WINAPI *CoTaskMemFreeFn)(LPVOID);
-                        CoTaskMemFreeFn free_fn = ole32 ? (CoTaskMemFreeFn)(void *)GetProcAddress(ole32, "CoTaskMemFree") : NULL;
+                        CoTaskMemFreeFn free_fn =
+                            ole32 ? (CoTaskMemFreeFn)(void *)GetProcAddress(ole32, "CoTaskMemFree") : NULL;
                         if (free_fn) free_fn(full_pidl);
                     }
                 }
@@ -804,7 +604,7 @@ static int shell_try_handle_create_process_w(LPCWSTR app_name, LPCWSTR cmdline, 
     if (app_name && levi_shell_is_explorer_exe(app_name)) {
         if (!cmdline) return 0;
         wchar_t first[512];
-        const wchar_t *rest = levi_shell_next_token(cmdline, first, sizeof first / sizeof first[0]);
+        const wchar_t *rest = shell_next_token(cmdline, first, sizeof first / sizeof first[0]);
         if (rest && levi_shell_is_explorer_exe(first)) {
             parsed = levi_shell_parse_explorer_args(rest, target, sizeof target / sizeof target[0], &reveal);
         } else {
@@ -1210,13 +1010,15 @@ static PIDLIST_ABSOLUTE shell_browse_folder_common(const WCHAR *title, PCIDLIST_
     *out_handled = 0;
     if (!shell_bridge_configured) return NULL;
     HMODULE shell32 = GetModuleHandleW(L"shell32.dll");
-    ILCreateFromPathWFn create_pidl = shell32 ? (ILCreateFromPathWFn)(void *)GetProcAddress(shell32, "ILCreateFromPathW") : NULL;
+    ILCreateFromPathWFn create_pidl =
+        shell32 ? (ILCreateFromPathWFn)(void *)GetProcAddress(shell32, "ILCreateFromPathW") : NULL;
     if (!create_pidl) return NULL;
 
     WCHAR root_path[4096];
     root_path[0] = 0;
     if (pidl_root) {
-        SHGetPathFromIDListWFn get_path = (SHGetPathFromIDListWFn)(void *)GetProcAddress(shell32, "SHGetPathFromIDListW");
+        SHGetPathFromIDListWFn get_path =
+            (SHGetPathFromIDListWFn)(void *)GetProcAddress(shell32, "SHGetPathFromIDListW");
         if (get_path) get_path(pidl_root, root_path);
     }
 
@@ -1299,52 +1101,24 @@ static int shell_skip_module(HMODULE mod, const WCHAR *name) {
 }
 
 static void shell_patch_module_iat(HMODULE mod) {
-    BYTE *base = (BYTE *)mod;
-    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
-    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return;
-    DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-    if (!rva) return;
-
-    for (IMAGE_IMPORT_DESCRIPTOR *desc = (IMAGE_IMPORT_DESCRIPTOR *)(base + rva); desc->Name; ++desc) {
-        if (!desc->OriginalFirstThunk || !desc->FirstThunk) continue;
-        IMAGE_THUNK_DATA64 *lookup = (IMAGE_THUNK_DATA64 *)(base + desc->OriginalFirstThunk);
-        IMAGE_THUNK_DATA64 *iat = (IMAGE_THUNK_DATA64 *)(base + desc->FirstThunk);
-        for (; lookup->u1.AddressOfData; ++lookup, ++iat) {
-            if (IMAGE_SNAP_BY_ORDINAL64(lookup->u1.Ordinal)) continue;
-            IMAGE_IMPORT_BY_NAME *imp = (IMAGE_IMPORT_BY_NAME *)(base + lookup->u1.AddressOfData);
-            const char *sym = (const char *)imp->Name;
-            PVOID replacement = NULL;
-            PVOID volatile *real_slot = NULL;
-
-            if (!strcmp(sym, "ShellExecuteW")) { replacement = (PVOID)&bridge_shell_execute_w; real_slot = (PVOID volatile *)&real_shell_execute_w; }
-            else if (!strcmp(sym, "ShellExecuteA")) { replacement = (PVOID)&bridge_shell_execute_a; real_slot = (PVOID volatile *)&real_shell_execute_a; }
-            else if (!strcmp(sym, "ShellExecuteExW")) { replacement = (PVOID)&bridge_shell_execute_ex_w; real_slot = (PVOID volatile *)&real_shell_execute_ex_w; }
-            else if (!strcmp(sym, "ShellExecuteExA")) { replacement = (PVOID)&bridge_shell_execute_ex_a; real_slot = (PVOID volatile *)&real_shell_execute_ex_a; }
-            else if (!strcmp(sym, "SHOpenFolderAndSelectItems")) { replacement = (PVOID)&bridge_sh_open_folder; real_slot = (PVOID volatile *)&real_sh_open_folder; }
-            else if (!strcmp(sym, "CreateProcessW")) { replacement = (PVOID)&bridge_create_process_w; real_slot = (PVOID volatile *)&real_create_process_w; }
-            else if (!strcmp(sym, "CreateProcessA")) { replacement = (PVOID)&bridge_create_process_a; real_slot = (PVOID volatile *)&real_create_process_a; }
-            else if (!strcmp(sym, "WinExec")) { replacement = (PVOID)&bridge_win_exec; real_slot = (PVOID volatile *)&real_win_exec; }
-            else if (shell_bridge_configured && !strcmp(sym, "GetOpenFileNameW")) { replacement = (PVOID)&bridge_get_open_file_name_w; real_slot = (PVOID volatile *)&real_get_open_file_name_w; }
-            else if (shell_bridge_configured && !strcmp(sym, "GetOpenFileNameA")) { replacement = (PVOID)&bridge_get_open_file_name_a; real_slot = (PVOID volatile *)&real_get_open_file_name_a; }
-            else if (shell_bridge_configured && !strcmp(sym, "GetSaveFileNameW")) { replacement = (PVOID)&bridge_get_save_file_name_w; real_slot = (PVOID volatile *)&real_get_save_file_name_w; }
-            else if (shell_bridge_configured && !strcmp(sym, "GetSaveFileNameA")) { replacement = (PVOID)&bridge_get_save_file_name_a; real_slot = (PVOID volatile *)&real_get_save_file_name_a; }
-            else if (shell_bridge_configured && !strcmp(sym, "SHBrowseForFolderW")) { replacement = (PVOID)&bridge_sh_browse_for_folder_w; real_slot = (PVOID volatile *)&real_sh_browse_for_folder_w; }
-            else if (shell_bridge_configured && !strcmp(sym, "SHBrowseForFolderA")) { replacement = (PVOID)&bridge_sh_browse_for_folder_a; real_slot = (PVOID volatile *)&real_sh_browse_for_folder_a; }
-
-            if (!replacement) continue;
-            PVOID cur = (PVOID)(ULONG_PTR)iat->u1.Function;
-            if (cur == replacement) continue;
-            if (real_slot) {
-                InterlockedCompareExchangePointer(real_slot, cur, NULL);
-            }
-            DWORD protection;
-            if (!VirtualProtect(&iat->u1.Function, sizeof(void *), PAGE_READWRITE, &protection)) continue;
-            InterlockedExchangePointer((PVOID volatile *)&iat->u1.Function, replacement);
-            VirtualProtect(&iat->u1.Function, sizeof(void *), protection, &protection);
-        }
-    }
+    const LeviIatHook hooks[] = {
+        { "ShellExecuteW",              (PVOID)&bridge_shell_execute_w,      (PVOID volatile *)&real_shell_execute_w },
+        { "ShellExecuteA",              (PVOID)&bridge_shell_execute_a,      (PVOID volatile *)&real_shell_execute_a },
+        { "ShellExecuteExW",            (PVOID)&bridge_shell_execute_ex_w,   (PVOID volatile *)&real_shell_execute_ex_w },
+        { "ShellExecuteExA",            (PVOID)&bridge_shell_execute_ex_a,   (PVOID volatile *)&real_shell_execute_ex_a },
+        { "SHOpenFolderAndSelectItems", (PVOID)&bridge_sh_open_folder,       (PVOID volatile *)&real_sh_open_folder },
+        { "CreateProcessW",             (PVOID)&bridge_create_process_w,     (PVOID volatile *)&real_create_process_w },
+        { "CreateProcessA",             (PVOID)&bridge_create_process_a,     (PVOID volatile *)&real_create_process_a },
+        { "WinExec",                    (PVOID)&bridge_win_exec,             (PVOID volatile *)&real_win_exec },
+        { "GetOpenFileNameW",           (PVOID)&bridge_get_open_file_name_w, (PVOID volatile *)&real_get_open_file_name_w },
+        { "GetOpenFileNameA",           (PVOID)&bridge_get_open_file_name_a, (PVOID volatile *)&real_get_open_file_name_a },
+        { "GetSaveFileNameW",           (PVOID)&bridge_get_save_file_name_w, (PVOID volatile *)&real_get_save_file_name_w },
+        { "GetSaveFileNameA",           (PVOID)&bridge_get_save_file_name_a, (PVOID volatile *)&real_get_save_file_name_a },
+        { "SHBrowseForFolderW",         (PVOID)&bridge_sh_browse_for_folder_w, (PVOID volatile *)&real_sh_browse_for_folder_w },
+        { "SHBrowseForFolderA",         (PVOID)&bridge_sh_browse_for_folder_a, (PVOID volatile *)&real_sh_browse_for_folder_a },
+    };
+    size_t count = shell_bridge_configured ? (sizeof hooks / sizeof hooks[0]) : 8u;
+    (void)levi_patch_iat(mod, hooks, count, 0, NULL);
 }
 
 static void shell_scan_modules(void) {
@@ -1369,9 +1143,7 @@ static void shell_scan_modules(void) {
 
 static DWORD WINAPI shell_watch_thread(void *unused) {
     (void)unused;
-    HMODULE pinned = NULL;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                       (LPCWSTR)&shell_watch_thread, &pinned);
+    (void)levi_pin_self((const void *)&shell_watch_thread);
     shell_scan_modules();
     OutputDebugStringA("LeviWineBridge: Wine shell/dialog bridge ready\n");
     for (int i = 0; i < 150; ++i) {
@@ -1386,10 +1158,9 @@ static DWORD WINAPI shell_watch_thread(void *unused) {
     return 0;
 }
 
-static int start_shell_fix(HMODULE module) {
+int start_shell_fix(HMODULE module) {
     /* Strictly Wine-only: completely inert on native Windows. */
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (!ntdll || !GetProcAddress(ntdll, "wine_get_version")) return 0;
+    if (!levi_is_wine()) return 0;
 
     char flag[16];
     DWORD n = GetEnvironmentVariableA("LEVI_WINE_SHELL_FIX", flag, sizeof flag);
@@ -1419,5 +1190,4 @@ static int start_shell_fix(HMODULE module) {
     return 1;
 }
 
-#endif /* LEVI_SHELL_FIX_PURE_TEST */
-#endif /* LEVI_WINE_BRIDGE_SHELL_FIX_H */
+#endif /* defined(_WIN32) && !defined(LEVI_UNIT_TEST) */
